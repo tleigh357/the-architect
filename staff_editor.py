@@ -136,7 +136,7 @@ class LoreModal(discord.ui.Modal,title="Edit published Noctavian lore"):
         except (discord.HTTPException,ValueError) as e:
             await reply(i,"Could not edit this page: "+type(e).__name__+". If the thread is archived or locked, staff may need to reopen it first.")
 
-async def open_lore(i,m):
+async def open_lore(i: discord.Interaction,m: discord.Message):
     try:
         if not await authorized(i):return await reply(i,"Only authorized staff may edit published lore.")
         if not lore_source(m):return await reply(i,"Select a published Noctavia lore embed created by The Architect.")
