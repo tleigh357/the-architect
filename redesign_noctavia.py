@@ -76,6 +76,17 @@ CATS=[
 KEEP={"welcome","rules-and-consent","announcements","introductions","out-of-character","role-requests","staff-discussion"}
 TITLE={"kingdom-overview":"The Kingdom of Noctavia","ancient-history":"The History of Noctavia","old-gods":"The Eight Divine Authorities","sacred-doctrine":"The Doctrine of Sacred Order","high-sanctum":"The High Sanctum","marriage-and-betrothal":"Marriage & Sacred Union","magic-and-limitations":"Magic & Its Limitations","the-veiled-society":"The Veiled Society"}
 def title(s): return TITLE.get(s,s.replace("-"," ").title())
+SMALL=str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ","ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘQʀꜱᴛᴜᴠᴡxʏᴢ")
+def small(s): return s.upper().translate(SMALL)
+def gothic(s):
+    special={"C":"ℭ","H":"ℌ","I":"ℑ","R":"ℜ","Z":"ℨ"}
+    return "".join(special.get(ch,chr(0x1D504+ord(ch)-65)) if "A"<=ch<="Z" else chr(0x1D51E+ord(ch)-97) if "a"<=ch<="z" else ch for ch in s)
+def category_style(s):
+    number,label=s.split(" ── ",1)
+    return number+" ── 〘 "+small(label)+" 〙"
+def forum_style(s): return "✦・"+s
+def post_style(s): return "❦ "+title(s)
+
 def access(cat,spec): return spec.get("access",cat["access"])
 def split_text(body,limit=3500):
     parts=[]
@@ -99,7 +110,7 @@ def validate():
     print("Validated v2:",len(seen),"source channels consolidated;","new forums:",sum(len(g) for _,g in CATS),flush=True)
 
 def embed(name,body,color):
-    e=discord.Embed(title="♛  "+title(name),description=body,color=color)
+    e=discord.Embed(title="♛  "+gothic(title(name)),description="────────── 𓏲ּ𝄢 ──────────\n\n"+body+"\n\n────────── 𓏲ּ𝄢 ──────────",color=color)
     e.set_footer(text="NOCTAVIA  •  In Tenebris, Aeternitas  |  "+MARK+" / "+name)
     return e
 
@@ -144,20 +155,26 @@ async def migrate(guild,client):
     def eq(a,b):return {x.id:v.pair() for x,v in a.items()}=={x.id:v.pair() for x,v in b.items()}
     categories=[]
     for old,(new,groups) in zip(DATA["categories"],CATS):
-        matches=[c for c in guild.categories if c.name in (old["name"],new)]
+        matches=[c for c in guild.categories if c.name in (old["name"],new,category_style(new))]
         if len(matches)!=1:raise RuntimeError("Missing or ambiguous category "+old["name"])
         categories.append(matches[0])
-    # Check original permissions before creating a replacement. Archived sources on a resumed run are exempt.
+    # Preserve any source whose permissions no longer match the original blueprint.
+    mismatched=set()
     for old in DATA["categories"]:
         for s in old["channels"]:
             ch=originals[s["name"]]
             if ch.category and ch.category.name.startswith("ARCHIVE ── "):continue
             if not eq(ch.overwrites,original_expected(access(old,s),s.get("read_only",False))) or ch.is_nsfw()!=s.get("age_restricted",False):
-                raise RuntimeError("Original permissions changed; review manually before migration: "+ch.name)
+                mismatched.add(ch.name)
+                print("Preserving customized original:",ch.name,flush=True)
     migrated=[]
     for old,(new,groups),cat in zip(DATA["categories"],CATS,categories):
         specs={s["name"]:s for s in old["channels"]}
         for _,name,sources,guide,color,ro in groups:
+            if mismatched.intersection(sources):
+                print("Skipped forum to preserve original access:",name,flush=True)
+                continue
+            name=forum_style(name)
             allow=access(old,specs[sources[0]])
             nsfw=specs[sources[0]].get("age_restricted",False)
             expected=overwrites(allow,ro)
@@ -182,7 +199,7 @@ async def migrate(guild,client):
                     body=f"**{title(src)}**\n\n{guide}.\n\nThis is a location or subject reference. Create a separate forum post for your scene, use the matching tag, and include participants, time and any consent requirements. Details not yet approved are provisional."
                 if not ro and src in DATA["lore"]:
                     body+="\n\nUse a separate post for discussion or roleplay."
-                post_title=title(src)[:100]
+                post_title=post_style(src)[:100]
                 if post_title in posts:
                     thread=posts[post_title]
                     msg=await thread.fetch_message(thread.id)
@@ -196,7 +213,7 @@ async def migrate(guild,client):
                 if not thread.locked:
                     await thread.edit(locked=True,reason=REASON)
                 migrated.append(src)
-        if cat.name!=new:await cat.edit(name=new,reason=REASON)
+        if cat.name!=category_style(new):await cat.edit(name=category_style(new),reason=REASON)
     # Keep text channels that are naturally chat or announcement channels.
     # Style the existing bot's seed messages rather than add duplicate lore.
     for src in ("welcome","rules-and-consent","announcements"):
