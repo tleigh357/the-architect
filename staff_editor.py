@@ -7,6 +7,7 @@ from discord import app_commands
 import royal_registry as royal
 import redesign_noctavia as v2
 import entry_gate
+import community_roles
 
 TARGET=discord.Object(id=v2.TARGET)
 MENTIONS=discord.AllowedMentions.none()
@@ -154,7 +155,7 @@ class LoreView(discord.ui.View):
 # Ordered navigation: known channels only. Unknown user-created channels are
 # retained, and no access overwrites, source messages or channel types change.
 NAV=[
- ["welcome","rules-and-consent","announcements","the-bots","introductions","questions-and-help","visitor-information"],
+ ["welcome","rules-and-consent","choose-your-roles","announcements","the-bots","introductions","questions-and-help","visitor-information"],
  ["history-and-geography","religion-and-culture","laws-and-governance","species-and-magic"],
  ["out-of-character","royal-registry","character-dossiers","character-applications","role-requests","plotting-and-connections","worldbuilding"],
  ["capital-streets","inn-and-tavern","the-capital"],
@@ -253,6 +254,7 @@ class Architect(discord.Client):
         self.add_view(RoyalView())
         self.add_view(LoreView())
         self.add_view(RulesView())
+        self.add_view(community_roles.RolesView())
         self.tree.add_command(app_commands.ContextMenu(name="Edit Noctavia lore",callback=open_lore),guild=TARGET)
         await self.tree.sync(guild=TARGET)
     async def on_ready(self):
@@ -292,13 +294,18 @@ class Architect(discord.Client):
                     except (discord.HTTPException,TypeError,ValueError):continue
             print("LORE EDITOR READY: context menu registered; visible buttons added:",attached,flush=True)
             try:
-                await organize_navigation(g)
-            except Exception as e:
-                print("NAV AUDIT FAILED:",type(e).__name__,str(e),flush=True)
-            try:
                 await entry_gate.configure(g,self,RulesView(),LoreView())
             except Exception as e:
                 print("ENTRY GATE FAILED:",type(e).__name__,str(e),flush=True)
+            else:
+                try:
+                    await community_roles.install(g,self)
+                except Exception as e:
+                    print("ROLE PAGE FAILED:",type(e).__name__,str(e),flush=True)
+            try:
+                await organize_navigation(g)
+            except Exception as e:
+                print("NAV AUDIT FAILED:",type(e).__name__,str(e),flush=True)
             print("ARCHITECT STAFF CONTROLS ONLINE",flush=True)
         except Exception as e:
             print("EDITOR INITIALIZATION FAILED:",type(e).__name__,str(e),flush=True)
