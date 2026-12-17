@@ -8,12 +8,14 @@ import io
 import os
 import discord
 import redesign_noctavia as v2
+import scene_channels
 
 MARK = "NOCTAVIA • Library guide v1 / "
 FILE_MARK = "NOCTAVIA • Library manuscript v1 / "
 NAV_MARK = "NOCTAVIA • Library navigation v1"
 REASON = "Consolidate Noctavia's reference library without deleting prior records"
-NAME = "✦・royal-library"
+NAME = scene_channels.styled("royal-library",prefix="✦・")
+def is_name(name):return scene_channels.canonical(name)=="royal-library"
 REVIEW_ID = 1583184323954344027
 MENTIONS = discord.AllowedMentions.none()
 PUBLIC_SOURCE = "https://type.ai/published/noTPAZGFJr"
@@ -111,7 +113,7 @@ No unapproved technology, military ranks, weapon standards or foreign rules of e
 }
 
 def plain(name):
-    return name.removeprefix("✧・").removeprefix("✦・")
+    return scene_channels.canonical(name)
 def url(g, channel):
     return f"https://discord.com/channels/{g.id}/{channel.id}"
 def embed(key):
@@ -125,12 +127,14 @@ def embed(key):
 
 def recognized(message,client):
     parent=getattr(message.channel,"parent",None)
-    if not message.guild or message.guild.id!=v2.TARGET or message.author.id!=client.user.id or len(message.embeds)!=1 or not isinstance(parent,discord.ForumChannel) or parent.name!=NAME:
+    if not message.guild or message.guild.id!=v2.TARGET or message.author.id!=client.user.id or len(message.embeds)!=1 or not isinstance(parent,discord.ForumChannel) or not is_name(parent.name):
         return None
     footer=message.embeds[0].footer.text or ""
     key=footer.removeprefix(MARK)
     return footer if footer.startswith(MARK) and key in (*VOLUMES,"INDEX") and message.id==message.channel.id else None
 
+def fingerprint(e):
+    return (e.title,e.description,e.footer.text,e.colour.value,tuple((f.name,f.value,f.inline) for f in e.fields))
 def payload(key):
     prefix=f"NOCTAVIA_LIBRARY_{key}_"
     count=int(os.getenv(prefix+"COUNT","0") or "0")
@@ -177,13 +181,17 @@ async def apply(g,client,view):
     cat=next(c for c in channels if isinstance(c,discord.CategoryChannel) and c.name==v2.category_style(v2.CATS[1][0]))
     old_names={v2.forum_style(x[1]) for x in v2.CATS[1][1]}
     old=[c for c in channels if isinstance(c,discord.ForumChannel) and c.category_id==cat.id and c.name in old_names]
-    matches=[c for c in channels if isinstance(c,discord.ForumChannel) and c.category_id==cat.id and c.name==NAME]
+    matches=[c for c in channels if isinstance(c,discord.ForumChannel) and c.category_id==cat.id and is_name(c.name)]
     if len(matches)>1:raise RuntimeError("ambiguous library forum")
     perms={g.default_role:discord.PermissionOverwrite(view_channel=False),
         accepted:discord.PermissionOverwrite(view_channel=True,read_message_history=True,send_messages=False,send_messages_in_threads=False,create_public_threads=False,create_private_threads=False),
         staff:discord.PermissionOverwrite(view_channel=True,read_message_history=True,send_messages=True,send_messages_in_threads=True,manage_threads=True)}
     forum=matches[0] if matches else await g.create_forum(name=NAME,category=cat,topic="Read the quick reference in each volume; the complete literary draft follows. Begin with the library index. New proposals require staff approval.",overwrites=perms,reason=REASON)
     forum=await client.fetch_channel(forum.id)
+    if forum.name!=NAME:
+        await forum.edit(name=NAME,reason="Restore Noctavia decorative lettering")
+        forum=await client.fetch_channel(forum.id)
+    if forum.name!=NAME:raise RuntimeError("library styling failed")
     if forum.permissions_for(g.default_role).view_channel or not forum.permissions_for(accepted).view_channel or not forum.permissions_for(staff).view_channel or forum.permissions_for(accepted).send_messages_in_threads or forum.permissions_for(accepted).send_messages:
         raise RuntimeError("library permission audit failed")
     print("LIBRARY FORUM VERIFIED",forum.id,flush=True)
@@ -225,10 +233,15 @@ async def apply(g,client,view):
             links=f"[Library index]({url(g,records['INDEX'][0])}) · "+" · ".join(f"[{k} — {VOLUMES[k][0]}]({url(g,records[k][0])})" for k in related)
             e.add_field(name="Related reading",value=links,inline=False)
             if channel_links(VOLUMES[key][4]):e.add_field(name="Server navigation",value=channel_links(VOLUMES[key][4]),inline=False)
-        if e.to_dict()!=m.embeds[0].to_dict() or not m.components:
+        # Preserve staff-customized titles; stylize only the installer title.
+        if e.title==embed(key).title:
+            e.title=("♛  "+v2.gothic("The Royal Library of Noctavia")) if key=="INDEX" else key+" · "+v2.small(VOLUMES[key][0])
+        if fingerprint(e)!=fingerprint(m.embeds[0]) or not m.components:
             await m.edit(embed=e,view=view,allowed_mentions=MENTIONS)
         fresh=await t.fetch_message(t.id)
-        if not recognized(fresh,client) or e.to_dict()!=fresh.embeds[0].to_dict():raise RuntimeError("starter readback failed "+key)
+        if not recognized(fresh,client) or fingerprint(e)!=fingerprint(fresh.embeds[0]):
+            print("LIBRARY STARTER DETAIL",key,"expected fields",[(f.name,len(f.value)) for f in e.fields],"received fields",[(f.name,len(f.value)) for f in fresh.embeds[0].fields],flush=True)
+            raise RuntimeError("starter readback failed "+key)
         if key!="INDEX":await attachment(t,client,key)
         print("LIBRARY POST VERIFIED",key,t.id,flush=True)
     review=await client.fetch_channel(REVIEW_ID)

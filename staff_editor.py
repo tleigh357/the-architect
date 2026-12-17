@@ -13,6 +13,7 @@ import rename_noctavia
 import publish_volumes
 import library_forum
 import scene_channels
+import server_language
 
 TARGET=discord.Object(id=v2.TARGET)
 MENTIONS=discord.AllowedMentions.none()
@@ -180,7 +181,7 @@ NAV=[
 ]
 COUNCIL="〘 ᴛʜᴇ ᴄᴏᴜɴᴄɪʟ ᴏꜰ ᴄᴀɴᴏɴ 〙"
 PREFIX_TEXT="✧・"
-def plain(n):return n.removeprefix("✧・").removeprefix("✦・")
+def plain(n):return scene_channels.canonical(n)
 def channel_kind(ch):
     if isinstance(ch,discord.ForumChannel):return "forum"
     if isinstance(ch,discord.TextChannel):return "text"
@@ -311,7 +312,7 @@ class Architect(discord.Client):
                     await community_roles.install(g,self)
                 except Exception as e:
                     print("ROLE PAGE FAILED:",type(e).__name__,str(e),flush=True)
-            has_library=any(isinstance(c,discord.ForumChannel) and c.name==library_forum.NAME for c in g.channels)
+            has_library=any(isinstance(c,discord.ForumChannel) and library_forum.is_name(c.name) for c in g.channels)
             # The initial migration has already completed once a new library exists.
             # Re-running old installers against retired channel layouts would be misleading.
             if not has_library:
@@ -331,6 +332,7 @@ class Architect(discord.Client):
             if has_library:
                 try:
                     await scene_channels.apply(g,self,LoreView(),lore_source)
+                    await scene_channels.stylize(g,self)
                 except Exception as e:
                     print("SCENE MIGRATION FAILED:",type(e).__name__,str(e),flush=True)
             try:
@@ -342,6 +344,7 @@ class Architect(discord.Client):
                 print("NAV AUDIT FAILED:",type(e).__name__,str(e),flush=True)
             try:
                 await library_forum.apply(g,self,LoreView())
+                await server_language.apply(g,self)
             except Exception as e:
                 print("LIBRARY CONSOLIDATION FAILED:",type(e).__name__,str(e),flush=True)
             print("ARCHITECT STAFF CONTROLS ONLINE",flush=True)

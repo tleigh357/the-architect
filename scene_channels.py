@@ -6,6 +6,11 @@ MARK="NOCTAVIA • Scene channel v1"
 ARCHIVE="〘 ᴀʀᴄʜɪᴠᴇᴅ ʀᴇꜰᴇʀᴇɴᴄᴇꜱ 〙"
 REASON="Use text channels for roleplay spaces; retain original bot-created records"
 MENTIONS=discord.AllowedMentions.none()
+REVERSE_SMALL=str.maketrans({b.lower():a.lower() for a,b in zip("ABCDEFGHIJKLMNOPQRSTUVWXYZ","ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘQʀꜱᴛᴜᴠᴡxʏᴢ")})
+def canonical(name):
+    return name.removeprefix("✧・").removeprefix("✦・").lower().translate(REVERSE_SMALL)
+def styled(name,prefix="✧・"):
+    return prefix+v2.small(name).lower()
 PLAN={
     3: {"the-capital":"The capital's neighborhoods, markets, gardens and public life."},
     4: {
@@ -74,7 +79,7 @@ async def guide(dest,client,description,rows):
     body=description+"\n\nWrite directly here, or open a thread for a separate scene. Follow the server rules and respect other writers' character agency."
     if rows:
         body+="\n\n**Location references**\n"+"\n".join(f"• [{name.removeprefix('❦ ')}]({m.jump_url})" for name,m in rows)
-    e=discord.Embed(title=dest.name.removeprefix("✧・").replace("-"," ").title(),description=body,color=v2.GOLD)
+    e=discord.Embed(title="♛  "+v2.gothic(canonical(dest.name).replace("-"," ").title()),description=body,color=v2.GOLD)
     e.set_footer(text=marker)
     if found:
         m=found[0]
@@ -96,6 +101,10 @@ async def apply(g,client,view,recognize):
     categories=[c for c in channels if isinstance(c,discord.CategoryChannel)]
     archives=[c for c in categories if c.name==ARCHIVE]
     if len(archives)>1:raise RuntimeError("duplicate archive category")
+    old_expected={v2.forum_style(n) for plans in PLAN.values() for n in plans}
+    if not archives and not any(isinstance(c,discord.ForumChannel) and c.name in old_expected for c in channels):
+        print("SCENE LAYOUT COMPLETE already migrated; no archive recreated",flush=True)
+        return
     archive=archives[0] if archives else await g.create_category(name=ARCHIVE,overwrites=archive_acl,reason=REASON)
     if archive.permissions_for(g.default_role).view_channel or archive.permissions_for(accepted).view_channel:raise RuntimeError("archive category not private")
     counts={"converted":0,"already_text":0,"preserved":0,"failed":0}
@@ -105,7 +114,7 @@ async def apply(g,client,view,recognize):
             try:
                 current=await g.fetch_channels()
                 old=[c for c in current if isinstance(c,discord.ForumChannel) and c.category_id==cat.id and c.name==v2.forum_style(name)]
-                target=[c for c in current if isinstance(c,discord.TextChannel) and c.category_id==cat.id and c.name=="✧・"+name]
+                target=[c for c in current if isinstance(c,discord.TextChannel) and c.category_id==cat.id and canonical(c.name)==name]
                 if len(old)>1 or len(target)>1:raise RuntimeError("duplicate source or target channel")
                 if not old:
                     if target:
@@ -126,7 +135,7 @@ async def apply(g,client,view,recognize):
                     dest=target[0]
                     if dest.topic!=topic:raise RuntimeError("existing target not created by migration")
                 else:
-                    dest=await g.create_text_channel(name="✧・"+name,category=cat,topic=topic,overwrites=f.overwrites,nsfw=f.nsfw,slowmode_delay=f.slowmode_delay,reason=REASON)
+                    dest=await g.create_text_channel(name=styled(name),category=cat,topic=topic,overwrites=f.overwrites,nsfw=f.nsfw,slowmode_delay=f.slowmode_delay,reason=REASON)
                 dest=await client.fetch_channel(dest.id)
                 if dest.category_id!=cat.id or acl(dest)!=acl(f) or dest.nsfw!=f.nsfw:
                     raise RuntimeError("new channel access fingerprint differs")
@@ -168,3 +177,29 @@ async def apply(g,client,view,recognize):
         if check.category_id!=archive.id or acl(check)!=before:raise RuntimeError("legacy library archive access changed")
         print("SCENE LIBRARY BACKUP MOVED",c.id,flush=True)
     print("SCENE LAYOUT COMPLETE",counts,"archive",archive.id,flush=True)
+
+async def stylize(g,client):
+    """Restore small-cap lettering on the 14 converted channels, in place."""
+    channels=await g.fetch_channels()
+    allowed={v2.category_style(v2.CATS[i][0]):set(plans) for i,plans in PLAN.items()}
+    catnames={c.id:c.name for c in channels if isinstance(c,discord.CategoryChannel)}
+    count=0
+    for c in channels:
+        if not isinstance(c,discord.TextChannel) or MARK not in (c.topic or ""):continue
+        name=canonical(c.name)
+        if name not in allowed.get(catnames.get(c.category_id),set()):continue
+        before=(acl(c),c.category_id,c.nsfw)
+        wanted=styled(name)
+        if c.name!=wanted:
+            await c.edit(name=wanted,reason="Restore Noctavia decorative lettering")
+        check=await client.fetch_channel(c.id)
+        if check.name!=wanted or (acl(check),check.category_id,check.nsfw)!=before:raise RuntimeError("stylized channel verification failed "+name)
+        async for m in check.history(limit=None):
+            if m.author.id==client.user.id and len(m.embeds)==1 and m.embeds[0].footer.text==MARK+" / guide":
+                e=discord.Embed.from_dict(m.embeds[0].to_dict())
+                e.title="♛  "+v2.gothic(name.replace("-"," ").title())
+                if e.title!=m.embeds[0].title:await m.edit(embed=e,allowed_mentions=MENTIONS)
+                break
+        print("SCENE STYLE VERIFIED",name,c.id,check.name,flush=True)
+        count+=1
+    print("SCENE STYLE COMPLETE",count,flush=True)
