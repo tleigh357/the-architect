@@ -8,6 +8,7 @@ import royal_registry as royal
 import redesign_noctavia as v2
 import entry_gate
 import community_roles
+import polish_lore
 
 TARGET=discord.Object(id=v2.TARGET)
 MENTIONS=discord.AllowedMentions.none()
@@ -306,6 +307,10 @@ class Architect(discord.Client):
                 await organize_navigation(g)
             except Exception as e:
                 print("NAV AUDIT FAILED:",type(e).__name__,str(e),flush=True)
+            try:
+                await polish_lore.apply(g,self,LoreView())
+            except Exception as e:
+                print("LORE POLISH FAILED:",type(e).__name__,str(e),flush=True)
             print("ARCHITECT STAFF CONTROLS ONLINE",flush=True)
         except Exception as e:
             print("EDITOR INITIALIZATION FAILED:",type(e).__name__,str(e),flush=True)
