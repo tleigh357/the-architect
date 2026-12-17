@@ -46,11 +46,32 @@ async def cleanup(guild,client):
         if body is None:return []
         parts=chunks(body)
         return sorted(f"{p}\n\n-# Noctavia setup • {src} • {i}/{len(parts)} • {hashlib.sha256(p.encode()).hexdigest()[:12]}" for i,p in enumerate(parts,1))
+    deleted_threads=set()
+    async def active_for(parent_id):
+        # Discord may temporarily return orphaned thread rows after a forum is deleted.
+        # Resolve unknown parents directly; never treat an unresolved row as empty.
+        raw=await guild._state.http.get_active_threads(guild.id)
+        result=[]
+        for row in raw.get("threads",[]):
+            tid=int(row["id"])
+            pid=row.get("parent_id")
+            if pid is None:
+                if tid in deleted_threads:continue
+                try:
+                    fresh=await guild._state.http.get_channel(tid)
+                except discord.NotFound:
+                    continue
+                pid=fresh.get("parent_id")
+                if pid is None:raise ValueError("Unresolved active thread parent")
+                row=fresh
+            if int(pid)==parent_id:
+                result.append(discord.Thread(guild=guild,state=guild._state,data=row))
+        return result
     async def safe_source(ch):
         if ch.id in protected or ch.name not in mapping or ch.category is None or ch.category.name not in ARCHIVES:return False
         if not same(ch.overwrites,ow(["Staff"])):return False
         if ch.topic not in ("Noctavia • Development lore / notices","Noctavia • Roleplay and worldbuilding"):return False
-        if any(t.parent_id==ch.id for t in await guild.active_threads()):return False
+        if await active_for(ch.id):return False
         for private in (False,True):
             async for _ in ch.archived_threads(limit=1,private=private):return False
         actual=[]
@@ -107,7 +128,7 @@ async def cleanup(guild,client):
                     candidates.append(ch)
                     print("Verified redundant:",ch.name,flush=True)
                 else:print("Preserved:",ch.name,flush=True)
-            except discord.HTTPException as e:print("Preserved; verification unavailable:",ch.name,type(e).__name__,flush=True)
+            except (discord.HTTPException, ValueError, TypeError) as e:print("Preserved; verification unavailable:",ch.name,type(e).__name__,flush=True)
     print("Verified cleanup candidates:",len(candidates),flush=True)
     if not APPLY:return
     removed=0
@@ -117,7 +138,7 @@ async def cleanup(guild,client):
                 await ch.delete(reason=REASON);removed+=1
                 print("Removed redundant setup channel:",ch.name,flush=True)
             else:print("Preserved after recheck:",ch.name,flush=True)
-        except discord.HTTPException as e:print("Could not remove safely:",ch.name,type(e).__name__,flush=True)
+        except (discord.HTTPException, ValueError, TypeError) as e:print("Could not remove safely:",ch.name,type(e).__name__,flush=True)
     async def unused_forum(f):
         if not same(f.overwrites,ow(["Staff"])) or f.category is None or f.category.name!=v3.FORUM_ARCHIVE:return False
         matches=[(old,new,group) for old,(new,groups) in zip(v2.DATA["categories"],v2.CATS) for group in groups if v2.forum_style(group[1])==f.name and group[1] in v3.CONVERT]
@@ -128,7 +149,7 @@ async def cleanup(guild,client):
         nsfw=specs[sources[0]].get("age_restricted",False)
         if f.nsfw!=nsfw or not await live_text_replacement(new,name,allow,nsfw):return False
         if any(src in v2.DATA["lore"] for src in sources):return False
-        threads={t.id:t for t in await guild.active_threads() if t.parent_id==f.id}
+        threads={t.id:t for t in await active_for(f.id)}
         async for t in f.archived_threads(limit=None):threads[t.id]=t
         if len(threads)!=len(sources):return False
         names={v2.post_style(src):src for src in sources}
@@ -143,17 +164,19 @@ async def cleanup(guild,client):
             if e.title!=expected.title or e.description!=expected.description or e.footer.text!=expected.footer.text or e.colour!=expected.colour:return False
             async for other in t.history(limit=None):
                 if other.id!=m.id:return False
-        return True
+        return set(threads)
     forums_removed=0
     for a in forum_archives:
         for f in a.channels:
             if not isinstance(f,discord.ForumChannel):continue
             try:
-                if await unused_forum(f):
+                verified=await unused_forum(f)
+                if verified:
                     await f.delete(reason=REASON);forums_removed+=1
+                    deleted_threads.update(verified)
                     print("Removed redundant setup-only forum:",f.name,flush=True)
                 else:print("Preserved unverified forum:",f.name,flush=True)
-            except discord.HTTPException as e:print("Preserved forum; verification unavailable:",f.name,type(e).__name__,flush=True)
+            except (discord.HTTPException, ValueError, TypeError) as e:print("Preserved forum; verification unavailable:",f.name,type(e).__name__,flush=True)
     current=await guild.fetch_channels()
     for a in archives+forum_archives:
         if not any(getattr(c,"category_id",None)==a.id for c in current):
