@@ -12,6 +12,7 @@ import polish_lore
 import rename_noctavia
 import publish_volumes
 import library_forum
+import scene_channels
 
 TARGET=discord.Object(id=v2.TARGET)
 MENTIONS=discord.AllowedMentions.none()
@@ -164,7 +165,7 @@ class LoreView(discord.ui.View):
 # retained, and no access overwrites, source messages or channel types change.
 NAV=[
  ["welcome","rules-and-consent","choose-your-roles","announcements","the-bots","introductions","questions-and-help","visitor-information"],
- ["history-and-geography","religion-and-culture","laws-and-governance","species-and-magic"],
+ ["royal-library","history-and-geography","religion-and-culture","laws-and-governance","species-and-magic"],
  ["out-of-character","royal-registry","character-dossiers","character-applications","role-requests","plotting-and-connections","worldbuilding"],
  ["capital-streets","inn-and-tavern","the-capital"],
  ["the-everveil","the-lowlands","lake-asterelle","the-mountains","the-coast","the-borderlands"],
@@ -310,10 +311,28 @@ class Architect(discord.Client):
                     await community_roles.install(g,self)
                 except Exception as e:
                     print("ROLE PAGE FAILED:",type(e).__name__,str(e),flush=True)
-            try:
-                await rename_noctavia.apply(g,self,LoreView())
-            except Exception as e:
-                print("NAMING MIGRATION FAILED:",type(e).__name__,str(e),flush=True)
+            has_library=any(isinstance(c,discord.ForumChannel) and c.name==library_forum.NAME for c in g.channels)
+            # The initial migration has already completed once a new library exists.
+            # Re-running old installers against retired channel layouts would be misleading.
+            if not has_library:
+                try:
+                    await rename_noctavia.apply(g,self,LoreView())
+                except Exception as e:
+                    print("NAMING MIGRATION FAILED:",type(e).__name__,str(e),flush=True)
+                try:
+                    polish_lore.PAGES.update({k:rename_noctavia.replace_names(v) for k,v in polish_lore.PAGES.items()})
+                    await polish_lore.apply(g,self,LoreView())
+                except Exception as e:
+                    print("LORE POLISH FAILED:",type(e).__name__,str(e),flush=True)
+                try:
+                    await publish_volumes.apply(g,self,LoreView())
+                except Exception as e:
+                    print("VOLUME PUBLISH FAILED:",type(e).__name__,str(e),flush=True)
+            if has_library:
+                try:
+                    await scene_channels.apply(g,self,LoreView(),lore_source)
+                except Exception as e:
+                    print("SCENE MIGRATION FAILED:",type(e).__name__,str(e),flush=True)
             try:
                 for row in NAV:
                     for index,name in enumerate(row):
@@ -321,15 +340,6 @@ class Architect(discord.Client):
                 await organize_navigation(g)
             except Exception as e:
                 print("NAV AUDIT FAILED:",type(e).__name__,str(e),flush=True)
-            try:
-                polish_lore.PAGES.update({k:rename_noctavia.replace_names(v) for k,v in polish_lore.PAGES.items()})
-                await polish_lore.apply(g,self,LoreView())
-            except Exception as e:
-                print("LORE POLISH FAILED:",type(e).__name__,str(e),flush=True)
-            try:
-                await publish_volumes.apply(g,self,LoreView())
-            except Exception as e:
-                print("VOLUME PUBLISH FAILED:",type(e).__name__,str(e),flush=True)
             try:
                 await library_forum.apply(g,self,LoreView())
             except Exception as e:

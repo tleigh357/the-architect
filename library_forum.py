@@ -203,8 +203,13 @@ async def apply(g,client,view):
         records[key]=(t,await t.fetch_message(t.id))
     readable={plain(c.name):c for c in channels if not isinstance(c,discord.CategoryChannel) and c.permissions_for(accepted).view_channel}
     global_names=("choose-your-roles","royal-registry","character-applications","worldbuilding","questions-and-help")
+    # Link to known in-world locations and faction channels even when a selectable
+    # role is required. Links never grant access; private archive channels are excluded.
+    live_categories={c.id for c in channels if isinstance(c,discord.CategoryChannel) and c.name in {v2.category_style(n) for n,_ in v2.CATS[:10]}}
+    linkable={plain(c.name):c for c in channels if isinstance(c,(discord.TextChannel,discord.ForumChannel)) and c.category_id in live_categories}
+    linkable.update(readable)
     def channel_links(names):
-        return " · ".join(f"[{n.replace('-',' ').title()}]({url(g,readable[n])})" for n in names if n in readable)
+        return " · ".join(f"[{n.replace('-',' ').title()}]({url(g,linkable[n])})"+(" (role access)" if n not in readable else "") for n in names if n in linkable)
     for key,(t,m) in records.items():
         if t.archived:
             t=await t.edit(archived=False,reason=REASON)
