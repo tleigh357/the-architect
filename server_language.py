@@ -227,6 +227,7 @@ async def apply(g,client):
             a,b=await audit_channel(c,client,redirects,None);messages+=a;topics+=b
         except (discord.HTTPException,RuntimeError,ValueError) as e:
             failed+=1;print("LANGUAGE CHANNEL FAILED",c.id,c.name,type(e).__name__,str(e),flush=True)
+    print("LANGUAGE ACTIVE AUDIT VERIFIED","channels",total,"message updates",messages,"topic updates",topics,"failures",failed,flush=True)
     deleted=0
     if archive and not failed:
         deleted=await remove_retired(g,client,archive,safe)

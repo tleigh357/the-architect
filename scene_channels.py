@@ -34,7 +34,15 @@ def acl(c):
     return tuple(sorted((r.id,o.pair()[0].value,o.pair()[1].value) for r,o in c.overwrites.items()))
 
 async def get_threads(g,f):
-    active={t.id:t for t in await g.active_threads() if t.parent_id==f.id}
+    # Discord's guild-wide response can transiently contain orphaned thread or
+    # member entries after a forum is deleted. Parse only this forum's threads.
+    data=await g._state.http.get_active_threads(g.id)
+    active={}
+    for item in data.get("threads",[]):
+        if str(item.get("parent_id"))!=str(f.id):continue
+        if item.get("id") is None:raise RuntimeError("active thread has no ID")
+        thread=discord.Thread(guild=g,state=g._state,data=item)
+        active[thread.id]=thread
     async for t in f.archived_threads(limit=None):active[t.id]=t
     return sorted(active.values(),key=lambda t:t.id)
 
@@ -102,7 +110,8 @@ async def apply(g,client,view,recognize):
     archives=[c for c in categories if c.name==ARCHIVE]
     if len(archives)>1:raise RuntimeError("duplicate archive category")
     old_expected={v2.forum_style(n) for plans in PLAN.values() for n in plans}
-    if not archives and not any(isinstance(c,discord.ForumChannel) and c.name in old_expected for c in channels):
+    active_cats={c.id for c in categories if c.name in {v2.category_style(v2.CATS[i][0]) for i in PLAN}}
+    if not any(isinstance(c,discord.ForumChannel) and c.category_id in active_cats and c.name in old_expected for c in channels):
         print("SCENE LAYOUT COMPLETE already migrated; no archive recreated",flush=True)
         return
     archive=archives[0] if archives else await g.create_category(name=ARCHIVE,overwrites=archive_acl,reason=REASON)
