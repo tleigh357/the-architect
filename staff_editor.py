@@ -9,6 +9,7 @@ import redesign_noctavia as v2
 import entry_gate
 import community_roles
 import polish_lore
+import rename_noctavia
 
 TARGET=discord.Object(id=v2.TARGET)
 MENTIONS=discord.AllowedMentions.none()
@@ -304,10 +305,18 @@ class Architect(discord.Client):
                 except Exception as e:
                     print("ROLE PAGE FAILED:",type(e).__name__,str(e),flush=True)
             try:
+                await rename_noctavia.apply(g,self,LoreView())
+            except Exception as e:
+                print("NAMING MIGRATION FAILED:",type(e).__name__,str(e),flush=True)
+            try:
+                for row in NAV:
+                    for index,name in enumerate(row):
+                        row[index]=rename_noctavia.CHANNELS.get(name,name)
                 await organize_navigation(g)
             except Exception as e:
                 print("NAV AUDIT FAILED:",type(e).__name__,str(e),flush=True)
             try:
+                polish_lore.PAGES.update({k:rename_noctavia.replace_names(v) for k,v in polish_lore.PAGES.items()})
                 await polish_lore.apply(g,self,LoreView())
             except Exception as e:
                 print("LORE POLISH FAILED:",type(e).__name__,str(e),flush=True)
