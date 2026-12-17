@@ -55,9 +55,20 @@ async def install(guild,client):
     perms={guild.default_role:discord.PermissionOverwrite(view_channel=True,read_message_history=True,send_messages=False,send_messages_in_threads=False,create_public_threads=False,create_private_threads=False),
            staff:discord.PermissionOverwrite(view_channel=True,read_message_history=True,send_messages=True,send_messages_in_threads=True,manage_threads=True),
            guild.me:discord.PermissionOverwrite(view_channel=True,read_message_history=True,send_messages=True,embed_links=True)}
+    # The entry gate migrates previously public pages to the Rules Accepted role.
+    # Accept that exact migration as well as the original installer permissions.
+    gate_roles=[r for r in guild.roles if r.name=="Rules Accepted"]
+    gated=None
+    if len(gate_roles)==1:
+        r=gate_roles[0]
+        if not r.managed and r.permissions.value==0 and not r.mentionable and r<guild.me.top_role:
+            gated=dict(perms)
+            gated[r]=discord.PermissionOverwrite.from_pair(*perms[guild.default_role].pair())
+            gated[guild.default_role]=discord.PermissionOverwrite.from_pair(*perms[guild.default_role].pair())
+            gated[guild.default_role].view_channel=False
     matches=[c for c in guild.channels if c.name==NAME]
     if matches:
-        if len(matches)!=1 or not isinstance(matches[0],discord.TextChannel) or matches[0].topic!=TOPIC or matches[0].category_id!=cat.id or not same(matches[0].overwrites,perms):
+        if len(matches)!=1 or not isinstance(matches[0],discord.TextChannel) or matches[0].topic!=TOPIC or matches[0].category_id!=cat.id or not (same(matches[0].overwrites,perms) or (gated is not None and same(matches[0].overwrites,gated))):
             raise RuntimeError("Registry channel conflicts with existing content or permissions")
         ch=matches[0]
     else:
