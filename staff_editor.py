@@ -149,6 +149,95 @@ class LoreView(discord.ui.View):
     @discord.ui.button(label="Edit lore",emoji="✏️",style=discord.ButtonStyle.secondary,custom_id="noctavia:lore:edit:v1")
     async def edit(self,i,button):await open_lore(i,i.message)
 
+
+# Ordered navigation: known channels only. Unknown user-created channels are
+# retained, and no access overwrites, source messages or channel types change.
+NAV=[
+ ["welcome","rules-and-consent","announcements","the-bots","introductions","questions-and-help","visitor-information"],
+ ["history-and-geography","religion-and-culture","laws-and-governance","species-and-magic"],
+ ["out-of-character","royal-registry","character-dossiers","character-applications","role-requests","plotting-and-connections","worldbuilding"],
+ ["capital-streets","inn-and-tavern","the-capital"],
+ ["the-everveil","the-lowlands","lake-asterelle","the-mountains","the-coast","the-borderlands"],
+ ["throne-room","royal-ballroom","royal-court","council-chamber","royal-council","diplomatic-chambers","diplomacy","private-residences"],
+ ["cathedral-and-temples","sacred-unions","clerical-council","confessional-requests","clerical-affairs","the-inquisition"],
+ ["guard-barracks","military-council","guard-and-command"],
+ ["noble-parlour","noble-assembly","house-of-the-veil","house-of-the-chalice","house-of-the-thorn","house-of-the-gilded-rose","house-of-the-obsidian-quill","house-of-the-ivory-moon"],
+ ["velvet-parlour","velvet-salons","the-whisper-market","sanguine-houses"],
+ ["canon-ledger","approved-events","house-records","treaties-and-continuity","pending-lore"],
+ ["staff-discussion","staff-records"],
+ ["council-discussion","pending-canon"]
+]
+COUNCIL="〘 ᴛʜᴇ ᴄᴏᴜɴᴄɪʟ ᴏꜰ ᴄᴀɴᴏɴ 〙"
+PREFIX_TEXT="✧・"
+def plain(n):return n.removeprefix("✧・").removeprefix("✦・")
+def channel_kind(ch):
+    if isinstance(ch,discord.ForumChannel):return "forum"
+    if isinstance(ch,discord.TextChannel):return "text"
+    return str(ch.type)
+def scope(g,ch):
+    return "public" if ch.permissions_for(g.default_role).view_channel else "restricted"
+def fingerprint(ch):
+    return (getattr(ch,"category_id",None),tuple(sorted((x.id,o.pair()[0].value,o.pair()[1].value) for x,o in ch.overwrites.items())),getattr(ch,"nsfw",False))
+async def organize_navigation(g):
+    before=await g.fetch_channels()
+    categories=[x for x in before if isinstance(x,discord.CategoryChannel)]
+    ordered=[v2.category_style(n) for n,_ in v2.CATS]+[COUNCIL]
+    by_name={}
+    for cat in categories:by_name.setdefault(cat.name,[]).append(cat)
+    if any(len(by_name.get(n,[]))!=1 for n in ordered):
+        print("NAV AUDIT: expected category missing or duplicated; no reordering applied",flush=True)
+        for cat in categories:print("NAV CATEGORY",cat.name,flush=True)
+        return
+    known=[by_name[n][0] for n in ordered]
+    ids={c.id for c in known}
+    unknown=sorted([c for c in categories if c.id not in ids],key=lambda c:(c.position,c.id))
+    old={c.id:fingerprint(c) for c in before}
+    # Only the original unstyled setup text channels are renamed.
+    # Existing custom channel names and topics remain untouched.
+    original_names=v2.KEEP|{"canon-ledger","approved-events","house-records","treaties-and-continuity","pending-lore"}
+    known_ids={c.id:i for i,c in enumerate(known)}
+    renamed=0
+    for ch in before:
+        if not isinstance(ch,discord.TextChannel) or ch.name not in original_names:continue
+        index=known_ids.get(ch.category_id)
+        if index is None or ch.name not in NAV[index]:continue
+        if ch.topic not in ("Noctavia • Development lore / notices","Noctavia • Roleplay and worldbuilding"):continue
+        dest=PREFIX_TEXT+ch.name
+        if any(c.id!=ch.id and c.name==dest and getattr(c,"category_id",None)==ch.category_id for c in before):continue
+        await ch.edit(name=dest,reason="Noctavia cohesive navigation",)
+        renamed+=1
+    current=await g.fetch_channels()
+    known_order={c.id:i for i,c in enumerate(known+unknown)}
+    payload=[{"id":c.id,"position":i} for i,c in enumerate(known+unknown)]
+    # Discord sorts text and forum channels within the same text-channel bucket.
+    # Reorder only children already in their own category; no sync_permissions.
+    for cat,index in [(c,i) for i,c in enumerate(known)]:
+        rank={n:i for i,n in enumerate(NAV[index])}
+        children=[ch for ch in current if getattr(ch,"category_id",None)==cat.id]
+        text=[ch for ch in children if isinstance(ch,(discord.TextChannel,discord.ForumChannel))]
+        text.sort(key=lambda ch:(rank.get(plain(ch.name),999),ch.position,ch.id))
+        payload.extend({"id":ch.id,"position":i} for i,ch in enumerate(text))
+    # Do not include any parent_id or lock_permissions field: position only.
+    await g._state.http.bulk_channel_update(g.id,payload,reason="Noctavia cohesive navigation order")
+    after=await g.fetch_channels()
+    changed=[ch.name for ch in after if ch.id in old and old[ch.id]!=fingerprint(ch)]
+    if changed:raise RuntimeError("Navigation audit found unexpected permission/category changes: "+", ".join(changed))
+    print("NAV AUDIT: renamed",renamed,"| category/access fingerprints unchanged",flush=True)
+    counts={"text":0,"forum":0,"other":0}
+    aftercats=sorted([ch for ch in after if isinstance(ch,discord.CategoryChannel)],key=lambda ch:(ch.position,ch.id))
+    for cat in aftercats:
+        children=sorted([ch for ch in after if getattr(ch,"category_id",None)==cat.id],key=lambda ch:(ch.position,ch.id))
+        details=[]
+        for ch in children:
+            kind=channel_kind(ch);counts[kind if kind in counts else "other"]+=1
+            details.append(kind[0].upper()+":"+ch.name+" ["+scope(g,ch)+"]")
+        print("NAV CATEGORY",cat.name,"|","; ".join(details),flush=True)
+        if cat.id not in ids:print("NAV REVIEW: extra category preserved",cat.name,flush=True)
+    uncategorized=[ch for ch in after if not isinstance(ch,discord.CategoryChannel) and getattr(ch,"category_id",None) is None]
+    for ch in uncategorized:print("NAV REVIEW: uncategorized channel preserved",channel_kind(ch),ch.name,flush=True)
+    print("NAV AUDIT COMPLETE:",len(aftercats),"categories;",counts,"; uncategorized",len(uncategorized),flush=True)
+
+
 class Architect(discord.Client):
     def __init__(self):
         super().__init__(intents=discord.Intents.default(),allowed_mentions=MENTIONS)
@@ -195,6 +284,10 @@ class Architect(discord.Client):
                             except discord.HTTPException:continue
                     except (discord.HTTPException,TypeError,ValueError):continue
             print("LORE EDITOR READY: context menu registered; visible buttons added:",attached,flush=True)
+            try:
+                await organize_navigation(g)
+            except Exception as e:
+                print("NAV AUDIT FAILED:",type(e).__name__,str(e),flush=True)
             print("ARCHITECT STAFF CONTROLS ONLINE",flush=True)
         except Exception as e:
             print("EDITOR INITIALIZATION FAILED:",type(e).__name__,str(e),flush=True)
