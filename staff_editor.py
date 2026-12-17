@@ -240,7 +240,7 @@ async def organize_navigation(g):
 
 
 class RulesView(LoreView):
-    @discord.ui.button(label="I Agree · Enter Noctavia",emoji="❦",style=discord.ButtonStyle.success,custom_id="noctavia:rules:accept:v1")
+    @discord.ui.button(label="I Agree · Enter Noctavia",emoji="✅",style=discord.ButtonStyle.success,custom_id="noctavia:rules:accept:v1")
     async def accept_rules(self,i,button):
         await entry_gate.accept(i,client)
 
