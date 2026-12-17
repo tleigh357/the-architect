@@ -14,6 +14,7 @@ import publish_volumes
 import library_forum
 import scene_channels
 import server_language
+import location_topics
 
 TARGET=discord.Object(id=v2.TARGET)
 MENTIONS=discord.AllowedMentions.none()
@@ -347,6 +348,10 @@ class Architect(discord.Client):
                 await server_language.apply(g,self)
             except Exception as e:
                 print("LIBRARY CONSOLIDATION FAILED:",type(e).__name__,str(e),flush=True)
+            try:
+                await location_topics.apply(g,self)
+            except Exception as e:
+                print("LOCATION TOPICS FAILED:",type(e).__name__,str(e),flush=True)
             print("ARCHITECT STAFF CONTROLS ONLINE",flush=True)
         except Exception as e:
             print("EDITOR INITIALIZATION FAILED:",type(e).__name__,str(e),flush=True)
