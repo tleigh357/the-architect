@@ -15,6 +15,7 @@ import library_forum
 import scene_channels
 import server_language
 import location_topics
+import clean_scene_posts
 
 TARGET=discord.Object(id=v2.TARGET)
 MENTIONS=discord.AllowedMentions.none()
@@ -352,6 +353,10 @@ class Architect(discord.Client):
                 await location_topics.apply(g,self)
             except Exception as e:
                 print("LOCATION TOPICS FAILED:",type(e).__name__,str(e),flush=True)
+            try:
+                await clean_scene_posts.apply(g,self)
+            except Exception as e:
+                print("SCENE CLEANUP FAILED:",type(e).__name__,str(e),flush=True)
             print("ARCHITECT STAFF CONTROLS ONLINE",flush=True)
         except Exception as e:
             print("EDITOR INITIALIZATION FAILED:",type(e).__name__,str(e),flush=True)
