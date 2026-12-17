@@ -11,6 +11,7 @@ import community_roles
 import polish_lore
 import rename_noctavia
 import publish_volumes
+import library_forum
 
 TARGET=discord.Object(id=v2.TARGET)
 MENTIONS=discord.AllowedMentions.none()
@@ -52,6 +53,8 @@ def read_claims(m):
 
 def lore_source(m):
     if not m.guild or m.guild.id!=v2.TARGET or m.author.id!=client.user.id or len(m.embeds)!=1:return None
+    new_volume=library_forum.recognized(m,client)
+    if new_volume:return new_volume
     volume=publish_volumes.valid_source(m,client)
     if volume:return volume
     mark=footer(m.embeds[0])
@@ -327,6 +330,10 @@ class Architect(discord.Client):
                 await publish_volumes.apply(g,self,LoreView())
             except Exception as e:
                 print("VOLUME PUBLISH FAILED:",type(e).__name__,str(e),flush=True)
+            try:
+                await library_forum.apply(g,self,LoreView())
+            except Exception as e:
+                print("LIBRARY CONSOLIDATION FAILED:",type(e).__name__,str(e),flush=True)
             print("ARCHITECT STAFF CONTROLS ONLINE",flush=True)
         except Exception as e:
             print("EDITOR INITIALIZATION FAILED:",type(e).__name__,str(e),flush=True)
