@@ -1,183 +1,440 @@
-"""One-shot, additive Noctavia server installer. Run --help for options."""
-import argparse
-import asyncio
-import hashlib
-import json
-import os
-from pathlib import Path
-
-ROOT = Path(__file__).resolve().parent
-DATA = json.loads((ROOT / 'noctavia.json').read_text(encoding='utf-8'))
-
-
-def chunks(body, limit=1850):
-    out, current = [], ''
-    for line in body.splitlines():
-        if len(line) > limit:
-            raise ValueError('Lore line exceeds safe message size; split it in noctavia.json.')
-        if len(current) + len(line) + 1 > limit:
-            out.append(current.rstrip())
-            current = ''
-        current += line + '\n'
-    if current.strip():
-        out.append(current.rstrip())
-    return out
-
-
-def validate():
-    names = set()
-    for category in DATA['categories']:
-        for spec in category['channels']:
-            assert spec['name'] not in names, spec['name']
-            names.add(spec['name'])
-            for role in spec.get('access', category['access']) or []:
-                assert role in DATA['roles'], role
-    assert set(DATA['lore']) <= names
-    for body in DATA['lore'].values():
-        chunks(body)
-    print(f"Validated: {len(DATA['roles'])} roles, {len(DATA['categories'])} categories, {len(names)} text channels, {len(DATA['lore'])} seeded lore/rules channels.")
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--apply', action='store_true', help='Create resources in the target server; otherwise only validate the blueprint.')
-    parser.add_argument('--guild-id', default=os.getenv('NOCTAVIA_GUILD_ID'), help='ID of your new Discord server.')
-    args = parser.parse_args()
-    validate()
-    if not args.apply:
-        print('Dry run: no Discord connection and no changes. Use --apply to install.')
-        return
-    if not args.guild_id or not str(args.guild_id).isdigit():
-        parser.error('Set NOCTAVIA_GUILD_ID or supply --guild-id.')
-    token = os.getenv('DISCORD_BOT_TOKEN')
-    if not token:
-        parser.error('Set DISCORD_BOT_TOKEN locally. Never share it in chat or commit it.')
-    import discord
-    guild_id = int(args.guild_id)
-    path = ROOT / f'.noctavia-state-{guild_id}.json'
-    state = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {'roles': {}, 'categories': {}, 'channels': {}}
-    def save(kind, name, resource):
-        state[kind][name] = resource.id
-        tmp = path.with_suffix('.tmp')
-        tmp.write_text(json.dumps(state, indent=2), encoding='utf-8')
-        tmp.replace(path)
-    client = discord.Client(intents=discord.Intents.default(), allowed_mentions=discord.AllowedMentions.none())
-    started = False
-    failure = None
-
-    async def install(guild):
-        me = guild.me
-        if me is None or not me.guild_permissions.administrator:
-            raise RuntimeError('Grant this temporary setup bot Administrator before running; remove the bot after setup. Never grant this to RP roles.')
-        roles = {}
-        # Existing names are not silently reused: private permission targets must be known.
-        for name, color in DATA['roles'].items():
-            rid = state['roles'].get(name)
-            role = guild.get_role(rid) if rid else None
-            if role is not None and (role.name != name or role.permissions.administrator or role.managed):
-                raise RuntimeError(f'Existing recorded role changed or is unsafe: {name}')
-            if role is None:
-                if any(r.name == name for r in guild.roles):
-                    raise RuntimeError(f'Untracked role name already exists: {name}. Use a fresh server or resolve the collision manually.')
-                role = await guild.create_role(name=name, colour=discord.Colour(int(color.lstrip('#'), 16)), permissions=discord.Permissions.none(), mentionable=False, reason='Noctavia initial setup')
-                save('roles', name, role)
-                print('Created role:', name, flush=True)
-            roles[name] = role
-
-        def overwrites(access, read_only=False):
-            common = discord.PermissionOverwrite(view_channel=True, read_message_history=True, send_messages=not read_only)
-            if read_only:
-                common.create_public_threads = False
-                common.create_private_threads = False
-                common.send_messages_in_threads = False
-            out = {guild.default_role: common if access is None else discord.PermissionOverwrite(view_channel=False)}
-            if access is not None:
-                out.update({roles[r]: common for r in access})
-            out[roles['Staff']] = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True, create_public_threads=True, create_private_threads=True, send_messages_in_threads=True)
-            out[me] = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
-            return out
-
-        channels = {}
-        for category in DATA['categories']:
-            name = category['name']
-            rid = state['categories'].get(name)
-            existing = guild.get_channel(rid) if rid else None
-            if existing is not None:
-                if not isinstance(existing, discord.CategoryChannel) or existing.name != name:
-                    raise RuntimeError(f'Recorded category changed: {name}')
-                cat = existing
-            else:
-                if any(c.name == name for c in guild.categories):
-                    raise RuntimeError(f'Untracked category name exists: {name}')
-                cat = await guild.create_category(name, overwrites=overwrites(category['access']), reason='Noctavia initial setup')
-                save('categories', name, cat)
-                print('Created category:', name, flush=True)
-            for spec in category['channels']:
-                cname = spec['name']
-                access = spec.get('access', category['access'])
-                expected = overwrites(access, spec.get('read_only', False))
-                rid = state['channels'].get(cname)
-                existing = guild.get_channel(rid) if rid else None
-                if existing is not None:
-                    if not isinstance(existing, discord.TextChannel) or existing.name != cname or existing.category_id != cat.id:
-                        raise RuntimeError(f'Recorded channel changed: {cname}')
-                    if existing.overwrites != expected or existing.is_nsfw() != spec.get('age_restricted', False):
-                        raise RuntimeError(f'Permission or age restriction changed: {cname}. Review manually before resuming; no content posted.')
-                    channel = existing
-                else:
-                    if any(c.name == cname for c in cat.channels):
-                        raise RuntimeError(f'Untracked channel already exists: {name}/{cname}')
-                    channel = await guild.create_text_channel(cname, category=cat, overwrites=expected, nsfw=spec.get('age_restricted', False), topic='Noctavia • ' + ('Development lore / notices' if spec.get('read_only') else 'Roleplay and worldbuilding'), reason='Noctavia initial setup')
-                    save('channels', cname, channel)
-                    print('Created channel:', cname, flush=True)
-                channels[cname] = channel
-        # Verify all channel access maps before sending anything, including on a resumed run.
-        for category in DATA['categories']:
-            for spec in category['channels']:
-                cname = spec['name']
-                access = spec.get('access', category['access'])
-                actual = channels[cname].overwrites
-                expected = overwrites(access, spec.get('read_only', False))
-                if actual != expected:
-                    raise RuntimeError(f'Unexpected channel permission map for {cname}; no lore posted.')
-        for name, body in DATA['lore'].items():
-            channel = channels[name]
-            parts = chunks(body)
-            existing = set()
-            async for message in channel.history(limit=1000):
-                if message.author.id == client.user.id:
-                    existing.add(message.content)
-            for i, part in enumerate(parts, 1):
-                digest = hashlib.sha256(part.encode()).hexdigest()[:12]
-                content = f'{part}\n\n-# Noctavia setup • {name} • {i}/{len(parts)} • {digest}'
-                if content not in existing:
-                    await channel.send(content, allowed_mentions=discord.AllowedMentions.none())
-            print('Seeded lore:', name, flush=True)
-        print('Installation finished. Assign roles manually, audit permissions, remove setup bot, and approve canon before opening.', flush=True)
-
-    @client.event
-    async def on_ready():
-        nonlocal started, failure
-        if started:
-            return
-        started = True
-        try:
-            guild = client.get_guild(guild_id)
-            if guild is None:
-                raise RuntimeError('Bot is not in that server. Check the server ID and installation.')
-            print(f'Target: {guild.name} ({guild.id})', flush=True)
-            await install(guild)
-        except Exception as exc:
-            failure = exc
-        finally:
-            await client.close()
-
-    async def run():
-        async with client:
-            await client.start(token)
-    asyncio.run(run())
-    if failure:
-        raise failure
-
-if __name__ == '__main__':
-    main()
+{
+  "roles": {
+    "Noctavian Citizen": "#96918B",
+    "Foreign Visitor": "#758998",
+    "Nobility": "#9B657B",
+    "Royal Family": "#C8A563",
+    "Royal Council": "#A98559",
+    "Clergy": "#C1BCCB",
+    "Inquisitor": "#A9A1AF",
+    "Royal Guard": "#637C8F",
+    "Veil Initiate": "#65364C",
+    "Diplomat": "#8B81AB",
+    "Lorekeeper": "#87A59E",
+    "Staff": "#B64E5B",
+    "House of the Veil": "#574C72",
+    "House of the Chalice": "#8A3C50",
+    "House of the Thorn": "#557466",
+    "House of the Gilded Rose": "#B58C52",
+    "House of the Obsidian Quill": "#535365",
+    "House of the Ivory Moon": "#B5B6C9"
+  },
+  "categories": [
+    {
+      "name": "01 · THE GATES",
+      "access": null,
+      "channels": [
+        {
+          "name": "welcome",
+          "read_only": true
+        },
+        {
+          "name": "rules-and-consent",
+          "read_only": true
+        },
+        {
+          "name": "announcements",
+          "read_only": true
+        },
+        {
+          "name": "introductions"
+        },
+        {
+          "name": "questions-and-help"
+        }
+      ]
+    },
+    {
+      "name": "02 · THE ROYAL ARCHIVES",
+      "access": null,
+      "channels": [
+        {
+          "name": "kingdom-overview",
+          "read_only": true
+        },
+        {
+          "name": "ancient-history",
+          "read_only": true
+        },
+        {
+          "name": "geography",
+          "read_only": true
+        },
+        {
+          "name": "old-gods",
+          "read_only": true
+        },
+        {
+          "name": "sacred-doctrine",
+          "read_only": true
+        },
+        {
+          "name": "high-sanctum",
+          "read_only": true
+        },
+        {
+          "name": "marriage-and-betrothal",
+          "read_only": true
+        },
+        {
+          "name": "magic-and-limitations",
+          "read_only": true
+        },
+        {
+          "name": "society-and-everyday-life",
+          "read_only": true
+        },
+        {
+          "name": "government-and-law",
+          "read_only": true
+        },
+        {
+          "name": "species-guide",
+          "read_only": true
+        },
+        {
+          "name": "foreign-relations",
+          "read_only": true
+        }
+      ]
+    },
+    {
+      "name": "03 · THE WRITERS’ DESK",
+      "access": null,
+      "channels": [
+        {
+          "name": "character-template",
+          "read_only": true
+        },
+        {
+          "name": "character-submissions"
+        },
+        {
+          "name": "approved-characters"
+        },
+        {
+          "name": "plotting-and-partners"
+        },
+        {
+          "name": "role-requests"
+        },
+        {
+          "name": "worldbuilding-proposals"
+        },
+        {
+          "name": "continuity-questions"
+        },
+        {
+          "name": "out-of-character"
+        }
+      ]
+    },
+    {
+      "name": "04 · THE CROWNLANDS",
+      "access": [
+        "Noctavian Citizen",
+        "Foreign Visitor"
+      ],
+      "channels": [
+        {
+          "name": "capital-streets"
+        },
+        {
+          "name": "grand-cathedral"
+        },
+        {
+          "name": "grand-market"
+        },
+        {
+          "name": "opera-house"
+        },
+        {
+          "name": "public-gardens"
+        },
+        {
+          "name": "inn-and-tavern"
+        },
+        {
+          "name": "residential-district"
+        }
+      ]
+    },
+    {
+      "name": "05 · THE OUTLYING LANDS",
+      "access": [
+        "Noctavian Citizen",
+        "Foreign Visitor"
+      ],
+      "channels": [
+        {
+          "name": "vesperian-mountains"
+        },
+        {
+          "name": "the-everveil"
+        },
+        {
+          "name": "valemere-lowlands"
+        },
+        {
+          "name": "lake-asterelle"
+        },
+        {
+          "name": "mourning-coast"
+        },
+        {
+          "name": "borderlands"
+        }
+      ]
+    },
+    {
+      "name": "06 · THE SACRED CROWN",
+      "access": [
+        "Royal Family",
+        "Royal Council",
+        "Nobility",
+        "Diplomat"
+      ],
+      "channels": [
+        {
+          "name": "throne-room"
+        },
+        {
+          "name": "royal-ballroom"
+        },
+        {
+          "name": "council-chamber",
+          "access": [
+            "Royal Family",
+            "Royal Council"
+          ]
+        },
+        {
+          "name": "royal-residences",
+          "access": [
+            "Royal Family"
+          ]
+        },
+        {
+          "name": "diplomatic-chambers",
+          "access": [
+            "Royal Family",
+            "Royal Council",
+            "Diplomat"
+          ]
+        },
+        {
+          "name": "royal-correspondence",
+          "access": [
+            "Royal Family",
+            "Royal Council"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "07 · THE HIGH SANCTUM",
+      "access": [
+        "Clergy",
+        "Inquisitor"
+      ],
+      "channels": [
+        {
+          "name": "sanctum-halls"
+        },
+        {
+          "name": "clerical-council"
+        },
+        {
+          "name": "sacred-archives"
+        },
+        {
+          "name": "marriage-register"
+        },
+        {
+          "name": "inquisitorial-chambers",
+          "access": [
+            "Inquisitor"
+          ]
+        },
+        {
+          "name": "confessional-requests"
+        }
+      ]
+    },
+    {
+      "name": "08 · THE ROYAL GUARD",
+      "access": [
+        "Royal Guard",
+        "Royal Family",
+        "Royal Council"
+      ],
+      "channels": [
+        {
+          "name": "guard-barracks"
+        },
+        {
+          "name": "training-yard"
+        },
+        {
+          "name": "military-council"
+        },
+        {
+          "name": "investigations"
+        }
+      ]
+    },
+    {
+      "name": "09 · THE ANCIENT HOUSES",
+      "access": [
+        "Nobility",
+        "House of the Veil",
+        "House of the Chalice",
+        "House of the Thorn",
+        "House of the Gilded Rose",
+        "House of the Obsidian Quill",
+        "House of the Ivory Moon"
+      ],
+      "channels": [
+        {
+          "name": "hall-of-houses"
+        },
+        {
+          "name": "noble-assembly"
+        },
+        {
+          "name": "house-of-the-veil",
+          "access": [
+            "House of the Veil"
+          ]
+        },
+        {
+          "name": "house-of-the-chalice",
+          "access": [
+            "House of the Chalice"
+          ]
+        },
+        {
+          "name": "house-of-the-thorn",
+          "access": [
+            "House of the Thorn"
+          ]
+        },
+        {
+          "name": "house-of-the-gilded-rose",
+          "access": [
+            "House of the Gilded Rose"
+          ]
+        },
+        {
+          "name": "house-of-the-obsidian-quill",
+          "access": [
+            "House of the Obsidian Quill"
+          ]
+        },
+        {
+          "name": "house-of-the-ivory-moon",
+          "access": [
+            "House of the Ivory Moon"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "10 · THE VEIL",
+      "access": [
+        "Veil Initiate"
+      ],
+      "channels": [
+        {
+          "name": "the-veiled-society",
+          "read_only": true
+        },
+        {
+          "name": "velvet-salons"
+        },
+        {
+          "name": "midnight-masquerades"
+        },
+        {
+          "name": "sanguine-houses",
+          "age_restricted": true
+        },
+        {
+          "name": "whisper-markets"
+        },
+        {
+          "name": "unconsecrated"
+        }
+      ]
+    },
+    {
+      "name": "11 · THE LOREKEEPERS",
+      "access": [
+        "Lorekeeper",
+        "Staff"
+      ],
+      "channels": [
+        {
+          "name": "canon-ledger"
+        },
+        {
+          "name": "approved-events"
+        },
+        {
+          "name": "house-records"
+        },
+        {
+          "name": "treaties-and-continuity"
+        },
+        {
+          "name": "pending-lore"
+        }
+      ]
+    },
+    {
+      "name": "12 · STAFF CHAMBERS",
+      "access": [
+        "Staff"
+      ],
+      "channels": [
+        {
+          "name": "staff-discussion"
+        },
+        {
+          "name": "applications-review"
+        },
+        {
+          "name": "reports-and-moderation"
+        },
+        {
+          "name": "permissions-audit"
+        },
+        {
+          "name": "erriad-coordination"
+        }
+      ]
+    }
+  ],
+  "lore": {
+    "welcome": "# The Kingdom of Noctavia\n*Where devotion is demanded, desire is concealed, and eternity is a very long time to keep a secret.*\n\nWelcome to an independent gothic fantasy kingdom intended to share the Erriad universe, subject to mutual worldbuilder approval. Explore the Royal Archives, read the rules, and submit a character at the Writers’ Desk. Staff will grant in-character access according to your approved character and plot arrangements. Hidden locations are not automatically known to your character.",
+    "rules-and-consent": "# Out-of-character rules — working draft\nRespect other writers and their boundaries. No harassment, discrimination, or unsolicited explicit material. Do not control another player’s character or determine their injuries, relationships, arrest, exile, death or other major consequences without consent. Arrange betrothals, feeding, supernatural effects, and consequential storylines with all affected writers. In-character laws are not out-of-character obligations. Keep character knowledge separate from player knowledge. Staff approval is required for exceptional artifacts, resurrection, major political events and canon changes. Any crossover affecting Erriad requires agreement from both worldbuilders. Age-restricted channels are for adults only; follow Discord's rules and keep public channels non-explicit. Use staff reports privately rather than posting sensitive details publicly. Full community rules and age policy must be approved before opening.",
+    "announcements": "# Kingdom notices\nDevelopment server. Opening date, applications, and crossover announcements will be posted here by the owner.",
+    "kingdom-overview": "# The Kingdom of Noctavia\nDemonym: Noctavian. Motto: *In Tenebris, Aeternitas* — In darkness, eternity.\nAn ancient sovereign kingdom governed by an enduring aristocracy of vampiric bloodlines. Numerous species inhabit its territories. Noctavia is renowned for architecture, ancient estates, religious institutions, and courtly traditions. Unlike Erriad, it has preserved organized worship of the Old Gods. Its political landscape is defined by ancient families, sacred obligations, reputation, and rivalry.\nPublic virtue and private indulgence coexist. The Sacred Crown governs; the High Sanctum preserves doctrine; the Ancient Houses retain ancestral influence. Noctavia experiences ordinary daylight and darkness. The precise vampire biology and shared world map remain to be confirmed.",
+    "ancient-history": "# The Ancient Age\nScattered civilizations of various species inhabited Noctavia's territories. Ancient vampiric families preserved religious traditions and ancestral histories. Temples were centers of worship, education, medicine and community life.\n# The Age of Divergence\nAs humanity rose to prominence in Erriad, communities beyond its territories developed independently. Noctavian religious institutions endured, and faith became intertwined with political authority, family obligation and social standing.\n# The Sacred Unification\nAncient houses and religious authorities united under a sovereign Crown while retaining ancestral rights. Their founding agreement, the Covenant of Eternity, established the foundations of government, religion and aristocratic society.\n# The Age of Splendor\nCathedrals, estates, art, scholarship and trade flourished. Increasing religious restrictions encouraged clandestine associations and alternative doctrines.\n# Noctavia Today\nThe Crown, ancient houses and clergy coexist in a kingdom of religious devotion, political rivalry, forbidden relationships and private decadence. Dates and any shared historical links remain provisional until agreed with Erriad’s owner.",
+    "geography": "# Geography of Noctavia\nA temperate kingdom of mountains, ancient woodland, fertile valleys, lakes and rugged coastline. Cool winters, mild summers, rainfall and mist shape everyday life. Day and night follow ordinary cycles.\n**Vesperian Mountains:** Northern mountain range, fortresses, monasteries, mineral deposits and passes.\n**The Everveil:** Ancient woodland, secluded settlements, ancestral ruins and sacred places.\n**Valemere Lowlands:** Vineyards, orchards, farmland and noble estates.\n**Lake Asterelle:** Freshwater lake named for Asteria, with sanctuaries, fishing communities and pilgrimage sites.\n**Mourning Coast:** Cliffs, harbors, coves and lighthouses connecting the kingdom to foreign lands.\n**Crownlands:** Interior region containing the capital, royal residences, cathedrals and major institutions.\nSpring brings rainfall and flowers; summer is mild to moderately warm; autumn brings harvests and crimson forests; winter brings mountain snow and long nights. Exact borders and the position relative to Erriad are unconfirmed.",
+    "old-gods": "# The Eight Divine Authorities\nThe following preserve Erriad's established divine domains. Additional associations are Noctavian interpretations, not proof of divine intervention.\n**Aeternus — The First God:** Believed to have created the world; invoked in coronations and covenants.\n**Helion — God of the Sun:** Daylight and warmth; associated locally with truth, discipline and revelation.\n**Asteria — Goddess of the Moon & Stars:** Guide through darkness; especially revered by vampires and invoked in sacred unions.\n**Silvanus — God of Forests & Wildlife:** Associated with nature, instinct and restraint.\n**Neritha — Goddess of Rivers & Seas:** Associated with purification, passage and renewal.\n**Petraeus — God of Mountains & Stone:** Associated with endurance and ancestral foundations.\n**Vitaria — Goddess of Life & Healing:** Associated with recovery, family and continuation of bloodlines.\n**Anubaris — God of Death & the Afterlife:** Believed to guide the dead; honored through funeral rites and contemplation of mortality.",
+    "sacred-doctrine": "# The Doctrine of Sacred Order\nOrthodox Noctavian teachings hold that civilization is preserved through discipline, devotion, sacrifice and sacred obligations. Religion shapes legislation, marriage, inheritance and legitimacy. Rejection of established doctrine carries significant social consequences.\n**Devotion:** Faithfulness to gods, family, commitments and kingdom.\n**Temperance:** Mastery of appetite, instinct, anger and desire.\n**Legacy:** Preservation of ancestral knowledge, bloodlines and obligations.\n**Obedience:** Respect for divine teachings, legitimate authority and sacred duties.\n**Sacrifice:** Surrendering personal comforts or ambitions for a greater purpose.\nDesire itself is not necessarily condemned. Allowing desire to displace sacred obligation is considered sinful. The distinction between instinct and indulgence is a subject of theological dispute.",
+    "high-sanctum": "# The High Sanctum\nNoctavia's principal religious institution operates temples, cathedrals, monasteries, academies and congregations. Its recognition confers spiritual legitimacy on the Crown. It oversees marriage recognition, coronations, sacred ceremonies, religious education and doctrine.\n**Supreme Hierophant:** Highest religious authority.\n**Archprelate:** Territorial religious overseer.\n**High Priest/Priestess:** Leads major temples.\n**Inquisitor:** Investigates serious violations of doctrine.\n**Confessor:** Receives confessions and offers counsel.\n**Priest/Priestess:** Conducts worship and instruction.\n**Archivist:** Preserves sacred texts and genealogies.\n**Acolyte:** Undertakes temple service and education.\n**Novitiate:** Prepares for religious service.\nClergy remain subject to the kingdom's laws, though influence can complicate accountability.",
+    "marriage-and-betrothal": "# Marriage & Sacred Union\nMarriage joins individuals, families, obligations, inheritances and ancestral legacies. Arranged marriages are customary, especially among royalty, nobility and influential merchant families. Alliances, reconciliation, inheritance and financial security may motivate arrangements. Romantic affection is desirable but not required by orthodox doctrine; devotion is expected to develop through shared duty.\n**Betrothal:** Formal intentions recognized by families, often involving contracts, gifts, inheritance and religious blessings. Breaking a betrothal may have financial, reputational or political consequences.\n**Wedding:** Conducted under the night sky or in a cathedral. Asteria witnesses the union, Vitaria guards its future and Aeternus witnesses its permanence. Rings may carry names, vows or ancestral symbols.\n**Dissolution:** Requires recognition by the High Sanctum. Fraud, unlawful coercion, serious violations or exceptional circumstances may justify annulment. Wealth and influence may affect proceedings.\n**Forbidden relationships:** Affairs and unions that threaten arrangements can endanger family standing. Concealed courtship and correspondence flourish.\nOOC: All player-character unions and consequential developments require mutual agreement.",
+    "magic-and-limitations": "# Shared magical principles (from Erriad)\nInnate magical abilities are present from birth; training develops existing disciplines only. Nonmagical individuals cannot gain innate magic by study, rituals, spells or objects. Species-specific restrictions apply. Magical energy is finite; demanding magic requires rest and may cause weakness, collapse or unconsciousness.\nOnly suitably gifted individuals may enchant objects or create magical potions. Ordinary craftspeople, physicians, herbalists and apothecaries remain important; ordinary remedies cannot have supernatural effects. Enchantments and potions must have defined limits. Rare powerful items may require staff approval.\nHealing cannot reverse death; serious injuries require reasonable recovery. Necromancers with innate abilities may communicate with the deceased or influence remains within their established limits. True resurrection is exceptional, staff-controlled and not guaranteed. No power overrides another player’s agency. Noctavian religion may interpret magic as sacred without establishing the gods as its proven source.",
+    "society-and-everyday-life": "# Culture & Society\nNoctavia is home to many species. Its aristocratic culture emphasizes legacy, honor, devotion, restraint and ambition. Royalty, nobles, clergy, merchants, skilled workers, laborers, travelers and adventurers all have a place. Social rank affects opportunity, not inherent ability. Formal courtship, correspondence, seasonal balls, religious festivals and ancestral customs are prominent.\n# Everyday Life\nVineyards, farms, orchards, fishing, maritime trade, skilled crafts, jewelry, textiles, stained glass, medicine, education, hospitality, music and theatre sustain the kingdom. Housing ranges from modest cottages and rented rooms to noble estates and royal residences. Learning occurs through family instruction, apprenticeships, mentorship, formal study and experience. Travel uses footpaths, mounts, carriages and ships. Nighttime commerce is culturally significant; species-specific limitations remain unconfirmed. Player-owned establishments can be proposed for approval.",
+    "government-and-law": "# The Sacred Crown\nThe Crown governs legislation, diplomacy, taxation, military affairs and kingdom-wide order. The Ancient Houses retain ancestral influence and territorial responsibilities beneath the Crown; the High Sanctum recognizes spiritual legitimacy. The exact succession law and royal dynasty are not yet established.\n# Proposed legal framework\nOrdinary protections against murder, assault, theft, kidnapping, fraud and property destruction apply. Treason, espionage and smuggling threaten the Crown. Magic is not inherently criminal; its unlawful use is punishable. Local officials handle ordinary disputes; royal authority handles serious cases. Proposed distinctive laws include sanctuary, hospitality, ancestral covenants, sacred oaths, diplomatic protection and regulated feeding (pending species lore).\nAccusations do not establish guilt. Judicial outcomes involving player characters require consent; major events require staff approval. This is a working Noctavian legal framework, not a claim that Erriad's laws apply here.",
+    "species-guide": "# Species & Races — awaiting shared canon\nNoctavia has a predominantly vampiric aristocracy and a multispecies population. Vampire origins, feeding, lifespan, reproduction, vulnerabilities, transformations, and magical limits have not been provided. Do not invent exceptions or approve characters based on unsupported biology. Add the agreed Erriad Species & Races Guide here before opening applications.",
+    "foreign-relations": "# Relations with Erriad\nNoctavia is designed as an independent sister kingdom in the same universe, not a province of Erriad. This relationship, exact geography, treaties and cross-server travel remain subject to mutual approval. Shared foundations are the Old Gods, core magical mechanics and established species restrictions. Neither server may alter the other's canon without agreement. Crossovers may eventually include diplomacy, trade, arranged political unions and shared events.",
+    "character-template": "# Character application\nName and aliases:\nAge / apparent age:\nSpecies (shared guide required):\nCitizenship and residence:\nOccupation / title:\nHouse or affiliations:\nAppearance:\nPersonality and motivations:\nHistory:\nInnate magic and limitations:\nSkills and learned experience:\nRelationships / obligations:\nDesired roleplay themes:\nRequested restricted areas and justification:\nOOC boundaries (share only what you are comfortable sharing; sensitive details can go privately to staff):\nStaff approval status: Pending",
+    "the-veiled-society": "# The Veiled Society\n*Not every sin seeks forgiveness.*\nThe Veil is a collective term for hidden establishments, associations and individuals beyond orthodox approval, not a single organization.\n**Velvet Salons:** Private music, literature, entertainment, discreet companionship, political negotiations and clandestine meetings.\n**Sanguine Houses:** Establishments catering to vampiric appetites; some lawful and consensual, others criminal. Feeding mechanics await shared species lore. Exploitation is an in-character conflict, not permission to violate player boundaries.\n**Midnight Masquerades:** Invitation-only masked gatherings where identities, loyalties and purposes may be concealed.\n**Whisper Markets:** Networks trading secrets, correspondence, commodities and illicit services.\n**The Unconsecrated:** Diverse dissenters, reformers and alternative religious communities; no unified leadership.\nPublic virtue and private transgression coexist. Discovery can be more dangerous than transgression itself. All RP remains subject to consent and platform rules.",
+    "hall-of-houses": "# The Ancient Houses — working concepts\nThe following are provisional house labels, not established genealogies or assigned player positions.\nHouse of the Veil: Intelligence and foreign affairs.\nHouse of the Chalice: Religion and sacred traditions.\nHouse of the Thorn: Military affairs and defense.\nHouse of the Gilded Rose: Commerce and cultural patronage.\nHouse of the Obsidian Quill: Scholarship and archives.\nHouse of the Ivory Moon: Medicine, diplomacy and ceremony.\nEach house has its own restricted channel. Names, territories, family histories and leaders can be established through approved worldbuilding.",
+    "permissions-audit": "# Access policy\nStaff and the server owner can see all setup categories; the Lorekeeper role sees only its assigned archives plus public channels. Roles are manually granted after approval. Private access is additive: one writer with several character roles may see several areas. Discord cannot hide those areas from one of that writer's characters; enforce character knowledge separately. Private threads are not created automatically. Test role visibility before inviting members. Do not give RP roles Administrator, Manage Roles, or other real moderation powers.",
+    "pending-lore": "# Canon decisions still pending\nShared species guide and vampire biology; precise world map and borders; shared historical dates; royal dynasty and succession; house names and genealogies; final legal code and feeding rules; final server rules and age policy; crossover approval from Erriad’s owner. All lore seeded here is a development draft, except the supplied shared principles identified as such."
+  }
+}
