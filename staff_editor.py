@@ -6,6 +6,7 @@ import discord
 from discord import app_commands
 import royal_registry as royal
 import redesign_noctavia as v2
+import entry_gate
 
 TARGET=discord.Object(id=v2.TARGET)
 MENTIONS=discord.AllowedMentions.none()
@@ -130,7 +131,7 @@ class LoreModal(discord.ui.Modal,title="Edit published Noctavian lore"):
                 if m.embeds[0].to_dict()!=self.before:return await reply(i,"This page changed while you were editing. Reopen it before saving.")
                 e=discord.Embed.from_dict(self.before);e.title=str(self.heading.value);e.description=str(self.body.value)
                 # Edit in place: never publish to a different channel or widen permissions.
-                await m.edit(embed=e,view=LoreView(),allowed_mentions=MENTIONS)
+                await m.edit(embed=e,view=RulesView() if src==entry_gate.RULES else LoreView(),allowed_mentions=MENTIONS)
                 await audit(i,m,"lore "+src)
             await reply(i,"Lore updated in its original location. No permissions changed.")
         except (discord.HTTPException,ValueError) as e:
@@ -238,6 +239,11 @@ async def organize_navigation(g):
     print("NAV AUDIT COMPLETE:",len(aftercats),"categories;",counts,"; uncategorized",len(uncategorized),flush=True)
 
 
+class RulesView(LoreView):
+    @discord.ui.button(label="I Agree · Enter Noctavia",emoji="❦",style=discord.ButtonStyle.success,custom_id="noctavia:rules:accept:v1")
+    async def accept_rules(self,i,button):
+        await entry_gate.accept(i,client)
+
 class Architect(discord.Client):
     def __init__(self):
         super().__init__(intents=discord.Intents.default(),allowed_mentions=MENTIONS)
@@ -246,6 +252,7 @@ class Architect(discord.Client):
     async def setup_hook(self):
         self.add_view(RoyalView())
         self.add_view(LoreView())
+        self.add_view(RulesView())
         self.tree.add_command(app_commands.ContextMenu(name="Edit Noctavia lore",callback=open_lore),guild=TARGET)
         await self.tree.sync(guild=TARGET)
     async def on_ready(self):
@@ -288,6 +295,10 @@ class Architect(discord.Client):
                 await organize_navigation(g)
             except Exception as e:
                 print("NAV AUDIT FAILED:",type(e).__name__,str(e),flush=True)
+            try:
+                await entry_gate.configure(g,self,RulesView(),LoreView())
+            except Exception as e:
+                print("ENTRY GATE FAILED:",type(e).__name__,str(e),flush=True)
             print("ARCHITECT STAFF CONTROLS ONLINE",flush=True)
         except Exception as e:
             print("EDITOR INITIALIZATION FAILED:",type(e).__name__,str(e),flush=True)
