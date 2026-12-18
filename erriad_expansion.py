@@ -2,6 +2,8 @@
 No creation, edits, permission changes, or deletion are available in this module.
 """
 from collections import Counter
+import hashlib
+import re
 import discord
 import expansion_policy as policy
 import location_topics as locations
@@ -37,6 +39,39 @@ def snapshot_channels(channels,roles):
             "hoist":r.hoist,"mentionable":r.mentionable,"managed":r.managed}
     orders["roles"]=[r.id for r in sorted(roles,key=lambda r:(r.position,-r.id))]
     return {"channels":cdata,"roles":rdata,"order":orders}
+
+async def public_manuscripts(source,client,src_ch,*,include_bytes=False):
+    # Explicitly read only bot-authored, publicly published realm volumes.
+    # Never call library.attachment(), which can upload a missing document.
+    matches=[c for c in src_ch if isinstance(c,discord.ForumChannel) and library.is_name(c.name)]
+    if len(matches)!=1:raise RuntimeError("source royal library missing or ambiguous")
+    records={}
+    for t in await library.threads(matches[0]):
+        m=await t.fetch_message(t.id)
+        marker=library.recognized(m,client)
+        if not marker:continue
+        key=marker.removeprefix(library.MARK)
+        if key not in library.VOLUMES:continue
+        if key in records:raise RuntimeError("duplicate source volume "+key)
+        candidates=[]
+        async for msg in t.history(limit=None):
+            if msg.author.id!=client.user.id:continue
+            match=re.search(re.escape(library.FILE_MARK+key+" / ")+r"([a-f0-9]{64})(?:\s|$)",msg.content)
+            if match:candidates.append((msg,match.group(1)))
+        if len(candidates)!=1:raise RuntimeError("missing/ambiguous public manuscript "+key)
+        msg,expected=candidates[0]
+        filename=f"Noctavia-Volume-{key}-Full-Manuscript.txt"
+        if len(msg.attachments)!=1 or msg.attachments[0].filename!=filename or msg.attachments[0].size<=0:
+            raise RuntimeError("invalid public manuscript "+key)
+        data=await msg.attachments[0].read()
+        digest=hashlib.sha256(data).hexdigest()
+        if digest!=expected or len(data)!=msg.attachments[0].size:
+            raise RuntimeError("manuscript integrity check failed "+key)
+        record={"size":len(data),"sha256":digest,"filename":filename}
+        if include_bytes:record["data"]=data
+        records[key]=record
+    if set(records)!=set(library.VOLUMES):raise RuntimeError("public volume set incomplete")
+    return records
 
 async def preview(client,destination):
     if destination.id!=DESTINATION or SOURCE==DESTINATION:
@@ -87,8 +122,7 @@ async def preview(client,destination):
     missing=[key for key in required if not getattr(perms,key,False)]
     if missing:blockers.append("missing permissions: "+", ".join(missing))
     # The ten full manuscripts are server-side, not user messages or staff appendices.
-    volumes={key:len(library.payload(key) or b"") for key in library.VOLUMES}
-    if not all(volumes.values()):blockers.append("one or more manuscript payloads missing")
+    volumes=await public_manuscripts(source,client,src_ch)
     plan={"version":1,"destination":DESTINATION,"source":SOURCE,
           "baseline_digest":policy.digest(base),"categories":categories,"roles":newroles,
           "manuscripts":volumes,"new_channel_count":total_new,"blockers":blockers}
@@ -109,7 +143,7 @@ async def audit(client):
         for row in plan["categories"]:
             print("ERRIAD PREVIEW CATEGORY",row["name"],"children",len(row["channels"]),flush=True)
         print("ERRIAD PREVIEW COMPLETE","new categories",len(plan["categories"]),"new channels including categories",plan["new_channel_count"],
-              "new roles",len(plan["roles"]),"manuscripts",sum(v>0 for v in plan["manuscripts"].values()),
+              "new roles",len(plan["roles"]),"manuscripts",len(plan["manuscripts"]),
               "blockers",plan["blockers"],"digest",policy.digest(plan),"writes",0,
               "IMPORT DISABLED pending owner-reviewed plan and guarded adapter",flush=True)
     except Exception as exc:
