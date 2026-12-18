@@ -220,8 +220,4 @@ async def register(client,W):
     client.tree.add_command(preview_command,guild=target)
     client.tree.add_command(create_command,guild=target)
     print("ERRIAD LAYOUT COMMANDS REGISTERED; no automatic creation",flush=True)
-    try:
-        _,plan=await preview(client.get_guild(P.DESTINATION),client,W)
-        print("ERRIAD LAYOUT READONLY READY",len(plan["categories"]),plan["new_channel_objects"],"category insert index",plan["insert_at"],"sources",[(c["name"],c["permission_source"]["name"]) for c in plan["categories"]],"zero writes",flush=True)
-    except Exception as exc:
-        print("ERRIAD LAYOUT READONLY BLOCKED",type(exc).__name__,str(exc),"zero writes",flush=True)
+

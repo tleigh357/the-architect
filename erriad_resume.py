@@ -239,8 +239,4 @@ async def register(client,W):
     client.tree.add_command(resume_preview,guild=target)
     client.tree.add_command(resume_command,guild=target)
     print("ERRIAD RESUME COMMANDS REGISTERED; no automatic writes",flush=True)
-    try:
-        rev,_,_,_,_=await preview(client.get_guild(P.DESTINATION),client,W)
-        print("ERRIAD RESUME READONLY READY",rev["remaining_categories"],rev["remaining_channels"],rev["remaining_roles"],"zero writes",flush=True)
-    except Exception as exc:
-        print("ERRIAD RESUME READONLY BLOCKED",type(exc).__name__,str(exc),"zero writes",flush=True)
+

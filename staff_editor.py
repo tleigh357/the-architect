@@ -2,6 +2,7 @@
 import asyncio
 import os
 import re
+import time
 import discord
 from discord import app_commands
 import royal_registry as royal
@@ -274,8 +275,8 @@ class Architect(discord.Client):
     async def on_ready(self):
         if self.initialized:return
         self.initialized=True
-        # Audit the explicitly allowlisted expansion guild without any Discord writes.
-        await erriad_expansion.audit(self)
+        # Full source/receipt audits are explicit commands; avoid a burst of
+        # API requests on every reconnect.
         try:
             await erriad_writer.register(self)
         except Exception as e:
@@ -377,6 +378,30 @@ class Architect(discord.Client):
             raise
 
 client=Architect()
+async def run_with_cooldown():
+    global client
+    # Discord returned an HTML 429 at 02:36 UTC. Give it a full
+    # quiet interval from the last request before login; no IP rotation.
+    until=1797561990
+    initial=max(0,until-time.time())
+    if initial:
+        print("ARCHITECT DISCORD COOLING DOWN",int(initial),"seconds; no Discord requests",flush=True)
+        await asyncio.sleep(initial)
+    delay=600
+    while True:
+        client=Architect()
+        try:
+            async with client:
+                await client.start(os.environ["DISCORD_BOT_TOKEN"])
+            return
+        except discord.HTTPException as exc:
+            if exc.status!=429:raise
+            try:retry=float(exc.response.headers.get("Retry-After","0"))
+            except (AttributeError,ValueError,TypeError):retry=0
+            wait=max(delay,retry)
+            print("ARCHITECT DISCORD 429; waiting",int(wait),"seconds before retry; no requests during cooldown",flush=True)
+            await asyncio.sleep(wait)
+            delay=min(delay*2,3600)
 if __name__=="__main__":
     if os.getenv("NOCTAVIA_GUILD_ID")!=str(v2.TARGET):raise RuntimeError("Wrong guild")
-    client.run(os.environ["DISCORD_BOT_TOKEN"],log_handler=None)
+    asyncio.run(run_with_cooldown())

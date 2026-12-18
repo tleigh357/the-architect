@@ -489,7 +489,6 @@ async def audit_interrupted_import(client):
 
 async def register(client):
     if client.get_guild(DEST) is None:return
-    await audit_interrupted_import(client)
     @app_commands.command(name="noctavia-preview",description="Erriad staff-only read-only Noctavian expansion preview")
     @app_commands.default_permissions(manage_messages=True)
     async def preview_command(i:discord.Interaction):
