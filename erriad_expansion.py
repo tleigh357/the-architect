@@ -156,6 +156,14 @@ async def audit(client):
         print("ERRIAD AUDIT WAITING bot not in configured destination; zero writes",flush=True)
         return
     try:
+        # Role names/IDs and permission masks only; never list private membership.
+        for role in await destination.fetch_roles():
+            if role.managed or role.is_default():continue
+            perms=role.permissions
+            if (perms.administrator or perms.manage_messages or perms.moderate_members or perms.manage_channels or perms.manage_roles or perms.kick_members or perms.ban_members or
+                any(word in scenes.canonical(role.name) for word in ("mod","staff","admin"))):
+                print("ERRIAD MODERATOR CANDIDATE",role.id,repr(role.name),"admin",perms.administrator,"moderation",perms.manage_messages,perms.moderate_members,
+                      "manage channels",perms.manage_channels,"manage roles",perms.manage_roles,flush=True)
         base,plan=await preview(client,destination)
         print("ERRIAD AUDIT VERIFIED",destination.id,"owner",destination.owner_id,
               "protected channels",len(base["channels"]),"protected roles",len(base["roles"]),
