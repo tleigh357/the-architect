@@ -1,5 +1,7 @@
 """Lana's create-only Erriad scaffold. No rename, delete, conversion, or message API writes."""
 import io
+import base64
+from pathlib import Path
 import hmac
 import html
 import json
@@ -677,9 +679,9 @@ SPECIES_TOPIC="The peoples of Noctavia: documented species, character creation a
 SPECIES_REASON="Staff-approved Noctavia species reference and Character Register link"
 SPECIES_POSTS=(
     ("Start here · Species & character approval","Before you create a character",
-     "Noctavia is home to peoples of many lineages. These entries document their place in the realm, rather than establish new universal biology or automatic permission to play any species.\n\n"
+     "Noctavia is home to peoples of many lineages. All thirteen species and lineage options in this forum are available for character creation without a separate species approval. Ordinary character-sheet review still applies. Illustrations are examples, not mandatory appearances or evidence of universal biological traits.\n\n"
      "**Magic and limitations**\nMagic is innate and finite. Training refines a gift already present from birth; it cannot grant magic to the ungifted. Healing cannot resurrect the dead. Necromancy is regulated by the High Sanctum. True resurrection is an extraordinary divine matter, not a character ability.\n\n"
-     "**Approval**\nCheck with staff for new species, mixed lineage mechanics, unusual powers, and any detail that would change shared canon. Character approval applies even to documented peoples."),
+     "**Approval**\nOnly unlisted species, new shared-universe mechanics, and extraordinary or nonstandard abilities require additional lore review. All listed species are available; character-sheet approval is separate."),
     ("Vampires","The Ancient Blood",
      "Vampiric lineages are prominent among the Ancient Houses and the royal aristocracy. Their long lives shape inheritance, diplomacy, household traditions and nocturnal court life. Their power is checked by the Crown, the High Sanctum and the law; noble privilege is neither universal nor unlimited.\n\n"
      "**Character considerations**\nConsider your house, estate, occupation, ties to mortals, and responsibilities to the realm. Claim a royal dignity only through the Sacred Twelve registry.\n\n"
@@ -696,11 +698,50 @@ SPECIES_POSTS=(
     ("Mixed Lineages","Kin of More Than One Lineage",
      "Mixed-lineage citizens and nobles are recognized in Noctavian society. Family connections, household obligations and social standing are individual matters, not predetermined by ancestry.\n\n"
      "**Canon boundary**\nHybrid inheritance, fertility, lifespan, manifestation of magic and combinations of powers are not automatic. Submit the proposed parentage and mechanics for staff review, especially where vampiric biology or Erriad continuity is involved."),
+    ("Dhampirs","The Children of Two Lineages",
+     "Dhampirs are recognized as people of combined mortal and vampiric ancestry. Some make their homes among the Ancient Houses, while others live independently in the chartered boroughs and villages. A dhampir's background does not determine allegiance, rank, temperament or livelihood.\n\n"
+     "**Appearance & culture**\nIndividuals may display a mixture of mortal and vampiric features; appearances vary. They are not a separate social estate and are subject to the same laws as other citizens.\n\n"
+     "**Character creation**\nAvailable for play. Precise inheritance, feeding, lifespan, transformation and vampiric physiology remain unresolved in shared canon; no automatic supernatural advantage or immunity."),
+    ("Lycanthropes","The Peoples of the Wild",
+     "Lycanthropes are a shapeshifting people associated particularly with the forests of Ostrahn and the highland settlements. Some live in close-knit rural families; others serve as travelers, traders, foresters or citizens of the boroughs.\n\n"
+     "**Appearance & culture**\nAnimal-associated features may be visible in certain forms. Their customs vary by settlement and family; they are not inherently violent or governed by a single pack hierarchy.\n\n"
+     "**Character creation**\nAvailable for play. Shapeshifting is part of this species concept, but its triggers, forms, limits, costs and precise inheritance must fit the shared magic and combat rules. No forced transformation of another player character."),
+    ("Fae","The Kin of the Wood",
+     "Fae dwell among old groves, secluded valleys and woodland sanctuaries. Their communities possess varied customs, from small rural households to travelers and artisans living alongside other peoples. Their appearance and manners vary widely.\n\n"
+     "**Appearance & culture**\nPointed ears, unusual natural coloring or other delicate woodland features may appear in an individual. Fae are not inherently deceptive, immortal or bound to a single court.\n\n"
+     "**Character creation**\nAvailable for play. Innate gifts are finite; glamour, bargains, curses, flight, and any other extraordinary ability are not universal or automatically granted. Respect Erriad's established fae canon."),
+    ("Merefolk","The Peoples of the Waters",
+     "Merefolk are amphibious inhabitants of Noctavia's lakes, river estuaries and the Coast of Merault. Their livelihoods may include fishing, shipwork, navigation, craft and trade with shoreline settlements.\n\n"
+     "**Appearance & culture**\nAquatic adaptations such as gill-like markings, finned ears, webbed digits or patches of scales may distinguish individuals. Family customs, occupations and affiliations vary.\n\n"
+     "**Character creation**\nAvailable for play. The amphibious character concept is established locally; exact breathing tolerances, depth, endurance and physiology are not fixed. Aquatic adaptation does not confer magical control of water."),
+    ("Mothkin","The Night Weavers",
+     "Mothkin are nocturnal humanoids known for their velvety moth-like wings, delicate antennae and affinity for the evening hours. Some communities have developed traditions of weaving, embroidery, dyeing and textile trade; individuals may pursue any lawful calling.\n\n"
+     "**Appearance & culture**\nWings, patterns and coloration vary greatly. The lantern-lit boroughs and sheltered woodland villages are among the settings where these people may be encountered.\n\n"
+     "**Character creation**\nAvailable for play. The appearance is established; sustained flight, enhanced senses and other extraordinary traits are not automatic. No universal magic, lifespan or involuntary compulsions are assumed."),
+    ("Rookfolk","The Keepers of the High Roads",
+     "Rookfolk are corvid-like humanoids with dark feathering and avian features. Some communities make their homes near highland routes and remote settlements, where local traditions include roadkeeping, cartography, correspondence and hospitality to travelers.\n\n"
+     "**Appearance & culture**\nPlumage, stature and facial features vary. The name reflects their appearance, not a uniform temperament. A rookfolk character may inhabit any Noctavian estate, pursue any lawful occupation and form their own allegiances.\n\n"
+     "**Character creation**\nAvailable for play. Flight, superior senses, supernatural mimicry and other extraordinary abilities are not assumed. Precise biological limits remain open."),
+    ("Stonefolk","The Peoples of the Mountain",
+     "Stonefolk are mountain-dwelling humanoids distinguished by mineral-like skin, often associated with the Dravennic Range and its sheltered highland communities. Many traditions concern masonry, stonecraft and the preservation of mountain roads, but no occupation is compulsory.\n\n"
+     "**Appearance & culture**\nSkin may resemble slate, granite or other natural stone in texture and coloration. Individuals remain living people, not constructs or animated statues.\n\n"
+     "**Character creation**\nAvailable for play. Mineral-like appearance is not invulnerability, immunity to injury or innate geomancy. Exact physiology, lifespans and extraordinary traits are not fixed."),
+    ("Fiends","The People of Infernal Ancestry",
+     "Fiends are people of infernal ancestry. Their origins may be interpreted differently by families, theologians and foreign chroniclers, yet ancestry alone does not establish guilt, allegiance or moral character. Individuals may live and work in Noctavia under its ordinary laws.\n\n"
+     "**Appearance & culture**\nHorns, unusual coloration or other distinctive features may appear in individuals. Personal faith, occupation and social standing are matters of character and circumstance rather than inherent destiny.\n\n"
+     "**Character creation**\nAvailable for play. Infernal magic, immortality, soul contracts and other extraordinary abilities are not automatically granted. Do not alter Erriad's established fiend lore or assume biological mechanics not yet agreed."),
 )
 
 async def create_species_guide(g,client,W,actor):
     if g.id!=P.DESTINATION or not await W.A.may_import(g,actor):
         raise P.ProtectedResource("authorized Equinox staff only")
+    # The artwork is shipped with the deployment as a bounded, validated map.
+    art_data=json.loads(Path(__file__).with_name("species_art.json").read_text(encoding="utf-8"))
+    expected_art={title for title,_,_ in SPECIES_POSTS if not title.startswith("Start here")}
+    if set(art_data)!=expected_art:raise P.ProtectedResource("species artwork roster differs")
+    art={title:base64.b64decode(value,validate=True) for title,value in art_data.items()}
+    if any(not b.startswith(b"\xff\xd8\xff") or len(b)>500_000 for b in art.values()):
+        raise P.ProtectedResource("species artwork failed validation")
     raw=await g._state.http.get_all_guild_channels(g.id)
     baseline=W.A.snapshot_channels(raw,await g.fetch_roles())
     registry,data=await signed_noctavia(g,client,W,raw)
@@ -776,21 +817,74 @@ async def create_species_guide(g,client,W,actor):
     perm=forum.permissions_for(bot_member)
     if not (perm.view_channel and perm.read_message_history and perm.send_messages) or getattr(forum.flags,"require_tag",False):
         raise P.ProtectedResource("species forum permissions or required tags prevent publication")
-    existing=(await thread_inventory(g,[forum]))[forum.id]
-    created=0
+    # Include both active and archived thread identities. Do not adopt or edit
+    # a title owned by a member or an unregistered thread.
+    threads={}
+    for t in await g.active_threads():
+        if t.parent_id==forum.id:threads[t.id]=t
+    async for t in forum.archived_threads(limit=None):
+        if t.parent_id!=forum.id:raise P.ProtectedResource("foreign forum archive parent")
+        threads[t.id]=t
+    by_title={}
+    for t in threads.values():by_title.setdefault(post_title_key(t.name),[]).append(t)
+    created=0;illustrated=0
     for title,heading,description in SPECIES_POSTS:
         key=post_title_key(title)
-        if key in existing or any(post_title_key(t.name)==key for t in forum.threads):continue
+        found=by_title.get(key,[])
+        filename="noctavia-"+title.lower().replace(" ","-")+".jpg"
+        if found:
+            if len(found)!=1:raise P.ProtectedResource("ambiguous species post: "+title)
+            t=found[0]
+            if registry.owned.get(t.id)!={"kind":"thread","parent":forum.id}:
+                raise P.ProtectedResource("matching species title not owned by the expansion: "+title)
+            starter=await t.fetch_message(t.id)
+            if starter.author.id!=client.user.id or starter.channel.id!=t.id or len(starter.embeds)!=1:
+                raise P.ProtectedResource("species starter differs: "+title)
+            e=starter.embeds[0].copy()
+            if e.title!="❦  "+heading:raise P.ProtectedResource("species starter heading changed: "+title)
+            if title in art and not e.image.url:
+                # Preserve staff-edited prose and attachments; only add art.
+                registry.authorize(g.id,"edit",rid=t.id,kind="thread",parent=forum.id)
+                e.set_image(url="attachment://"+filename)
+                await starter.edit(embed=e,attachments=[*starter.attachments,discord.File(io.BytesIO(art[title]),filename=filename)],allowed_mentions=discord.AllowedMentions.none())
+                back=await t.fetch_message(t.id)
+                if not any(a.filename==filename for a in back.attachments) or not back.embeds[0].image.url:
+                    raise P.ProtectedResource("illustration readback failed: "+title)
+                illustrated+=1
+            elif title not in art:
+                original="Noctavia is home to peoples of many lineages. These entries document their place in the realm, rather than establish new universal biology or automatic permission to play any species."
+                current="Noctavia is home to peoples of many lineages. All thirteen species and lineage options in this forum are available for character creation without a separate species approval. Ordinary character-sheet review still applies. Illustrations are examples, not mandatory appearances or evidence of universal biological traits."
+                if original in (e.description or ""):
+                    registry.authorize(g.id,"edit",rid=t.id,kind="thread",parent=forum.id)
+                    e.description=e.description.replace(original,current,1).replace(
+                        "Check with staff for new species, mixed lineage mechanics, unusual powers, and any detail that would change shared canon. Character approval applies even to documented peoples.",
+                        "Only unlisted species, new shared-universe mechanics, and extraordinary or nonstandard abilities require additional lore review. All listed species are available; character-sheet approval is separate.",1)
+                    await starter.edit(embed=e,allowed_mentions=discord.AllowedMentions.none())
+                    back=await t.fetch_message(t.id)
+                    if current not in (back.embeds[0].description or ""):raise P.ProtectedResource("species availability update not verified")
+            continue
+        # Abort if a matching thread appeared concurrently instead of duplicating it.
+        if any(post_title_key(t.name)==key for t in forum.threads):
+            raise P.ProtectedResource("a species post appeared during publication; retry after review")
         registry.authorize(g.id,"create",kind="thread",parent=forum.id)
         e=W.guide_embed("❦  "+heading,description+
             f"\n\n**Further reading**\n<#{library_id}> · <#{guide_id}> · <#{application_id}>")
-        result=await forum.create_thread(name=title,embed=e,allowed_mentions=discord.AllowedMentions.none(),reason=SPECIES_REASON,auto_archive_duration=10080)
+        kwargs={}
+        if title in art:
+            e.set_image(url="attachment://"+filename)
+            kwargs["file"]=discord.File(io.BytesIO(art[title]),filename=filename)
+        result=await forum.create_thread(name=title,embed=e,allowed_mentions=discord.AllowedMentions.none(),reason=SPECIES_REASON,auto_archive_duration=10080,**kwargs)
         thread=result.thread
         if thread.guild.id!=g.id or thread.parent_id!=forum.id or result.message.author.id!=client.user.id:
             raise P.ProtectedResource("new species post identity differs")
         registry.record_created(g.id,thread.id,"thread",forum.id)
         await condense_receipt(g,client,W,registry,data)
-        existing.add(key);created+=1
+        if title in art:
+            back=await thread.fetch_message(thread.id)
+            if not any(a.filename==filename for a in back.attachments) or not back.embeds[0].image.url:
+                raise P.ProtectedResource("new species illustration not verified: "+title)
+            illustrated+=1
+        created+=1
         print("NOCTAVIA SPECIES POST CREATED",thread.id,title,flush=True)
     verified=(await thread_inventory(g,[forum]))[forum.id]
     if any(post_title_key(title) not in verified for title,_,_ in SPECIES_POSTS):
@@ -816,9 +910,81 @@ async def create_species_guide(g,client,W,actor):
     if not any(link in (e.description or "") for e in check.embeds):
         raise P.ProtectedResource("Character Register species link not verified")
     P.verify_protected(baseline,W.A.snapshot_channels(await g._state.http.get_all_guild_channels(g.id),await g.fetch_roles()))
-    print("NOCTAVIA SPECIES GUIDE COMPLETE",forum.id,"posts",len(SPECIES_POSTS),"created",created,"character guide",guide_id,"message",m.id,flush=True)
-    return forum.id,guide_id,created,len(SPECIES_POSTS)
+    print("NOCTAVIA SPECIES GUIDE COMPLETE",forum.id,"posts",len(SPECIES_POSTS),"created",created,"illustrations added",illustrated,"character guide",guide_id,"message",m.id,flush=True)
+    return forum.id,guide_id,created,len(SPECIES_POSTS),illustrated
 
+
+
+# Candidate groups are limited to related, signed Noctavia location channels.
+# An audit is advisory only; different ACLs or existing conversations are
+# reasons to retain the original channels, not to disclose their contents.
+CLUTTER_GROUPS=(
+    ("Noble Houses",("house-dauvren","house-vardonne","house-draust","house-bellecour","house-mornavec","house-ordelain")),
+    ("Royal Palace",("throne-room","royal-ballroom","council-chamber","diplomatic-chambers","private-residences")),
+    ("High Sanctum",("cathedral-and-temples","clerical-council","the-inquisition")),
+    ("Royal Guard",("guard-barracks","military-council")),
+    ("Noble Society",("noble-parlour","noble-assembly")),
+    ("The Capital",("the-capital","capital-streets","inn-and-tavern")),
+    ("Velvet Society",("velvet-parlour","velvet-salons")),
+)
+async def audit_noctavia_clutter(g,client,W,actor):
+    if g.id!=P.DESTINATION or not await W.A.may_import(g,actor):
+        raise P.ProtectedResource("authorized Equinox staff only")
+    raw=await g._state.http.get_all_guild_channels(g.id)
+    registry,data=await signed_noctavia(g,client,W,raw)
+    if not registry.complete:raise P.ProtectedResource("Noctavia import incomplete")
+    live={int(c["id"]):c for c in raw}
+    ids=data["channel_ids"]
+    active=await g.active_threads()
+    report=[]
+    for title,keys in CLUTTER_GROUPS:
+        channels=[]
+        for key in keys:
+            cid=ids.get(key)
+            row=live.get(cid)
+            rec=registry.owned.get(cid)
+            if not row or row["type"]!=0 or rec!={"kind":"channel","parent":int(row.get("parent_id") or 0)}:
+                channels.append({"key":key,"status":"missing or already changed; skip"})
+                continue
+            ch=await client.fetch_channel(cid)
+            if not isinstance(ch,discord.TextChannel) or ch.guild.id!=g.id or ch.category_id!=rec["parent"]:
+                channels.append({"key":key,"status":"identity differs; skip"})
+                continue
+            # Read message metadata only. A non-registered message, any
+            # writer-authored message, or any thread blocks retirement.
+            status="setup-only"
+            try:
+                if any(t.parent_id==cid for t in active):
+                    status="has active threads"
+                else:
+                    for private in (False,True):
+                        async for _ in ch.archived_threads(limit=1,private=private):
+                            status="has archived threads"
+                            break
+                        if status!="setup-only":break
+                if status=="setup-only":
+                    async for m in ch.history(limit=None):
+                        if m.author.id!=client.user.id or registry.owned.get(m.id)!={"kind":"message","parent":cid}:
+                            status="has writing or non-setup messages"
+                            break
+            except (discord.Forbidden,discord.HTTPException):
+                status="history or threads could not be fully checked"
+            channels.append({"key":key,"id":cid,"status":status,"parent":rec["parent"],
+                "permissions":acl_fingerprint(row.get("permission_overwrites",[])),
+                "nsfw":bool(row.get("nsfw",False))})
+        valid=all(c.get("id") for c in channels)
+        acl_same=valid and all((c["permissions"],c["nsfw"],c["parent"])==(channels[0]["permissions"],channels[0]["nsfw"],channels[0]["parent"]) for c in channels)
+        empty=valid and all(c["status"]=="setup-only" for c in channels)
+        verdict=("candidate: identical access and only setup content" if acl_same and empty else
+                 "keep separate: access, category or age restriction differs" if valid and not acl_same else
+                 "preserve originals: messages or threads need protection" if valid else
+                 "review missing or changed channels")
+        report.append({"group":title,"channels":channels,"same_access":bool(acl_same),"setup_only":bool(empty),"verdict":verdict})
+    # Log only the structural verdict and count; no messages or private ACLs.
+    for group in report:
+        print("NOCTAVIA CLUTTER AUDIT",group["group"],group["verdict"],[(c["key"],c["status"]) for c in group["channels"]],flush=True)
+    print("NOCTAVIA CLUTTER AUDIT COMPLETE",len(report),"groups; no writes",flush=True)
+    return report
 
 async def register(client,W):
     target=discord.Object(id=P.DESTINATION)
@@ -934,11 +1100,27 @@ async def register(client,W):
         if W.LOCK.locked():return await i.followup.send("Another operation is running; do not retry yet.",ephemeral=True)
         async with W.LOCK:
             try:
-                fid,gid,created,total=await create_species_guide(i.guild,client,W,i.user.id)
-                await i.followup.send(f"Species guide verified: <#{fid}> — {total} reference posts ({created} newly created). Linked inside <#{gid}>. Existing server channels and all other messages preserved; unresolved species mechanics remain subject to staff approval.",ephemeral=True)
+                fid,gid,created,total,illustrated=await create_species_guide(i.guild,client,W,i.user.id)
+                await i.followup.send(f"Species guide verified: <#{fid}> — {total} reference posts ({created} newly created), {illustrated} illustrations added. Linked inside <#{gid}>. Existing server channels and all other messages preserved; All thirteen listed species are available; unconfirmed mechanics still require lore review.",ephemeral=True)
             except Exception as e:
                 print("NOCTAVIA SPECIES GUIDE STOPPED",type(e).__name__,str(e),flush=True)
                 await i.followup.send("Species guide stopped: "+str(e)+". No deletions performed. Review any new forum before retrying.",ephemeral=True)
+    @app_commands.command(name="noctavia-clutter-audit",description="Read-only review of related Noctavia channels that might become forums")
+    @app_commands.default_permissions(manage_messages=True)
+    async def clutter_command(i:discord.Interaction):
+        if i.guild_id!=P.DESTINATION or i.guild is None:return await i.response.send_message("Wrong server.",ephemeral=True)
+        await i.response.defer(ephemeral=True,thinking=True)
+        if W.LOCK.locked():return await i.followup.send("Another operation is running; retry after it completes.",ephemeral=True)
+        async with W.LOCK:
+            try:
+                report=await audit_noctavia_clutter(i.guild,client,W,i.user.id)
+                detail="\n".join(f"• **{r['group']}** ({len(r['channels'])}): {r['verdict']}" for r in report)
+                await i.followup.send("**Noctavia clutter audit — no writes.**\n"+detail+
+                    "\nCandidate groups can be reviewed for a single forum with separate location posts. Other channels stay intact. No existing messages or permissions were changed.",ephemeral=True)
+            except Exception as e:
+                print("NOCTAVIA CLUTTER AUDIT STOPPED",type(e).__name__,str(e),flush=True)
+                await i.followup.send("Audit stopped: "+str(e)+". No writes.",ephemeral=True)
+    client.tree.add_command(clutter_command,guild=target)
     client.tree.add_command(species_command,guild=target)
     client.tree.add_command(condense_preview_command,guild=target)
     client.tree.add_command(condense_command,guild=target)
