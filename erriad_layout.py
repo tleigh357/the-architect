@@ -1923,7 +1923,7 @@ async def register(client,W):
             except Exception as e:
                 print("NOCTAVIA RP REORGANIZE STOPPED",type(e).__name__,str(e),flush=True)
                 await i.followup.send("Noctavia reorganization paused: "+str(e)+". No deletions. Existing history remains intact; review the new channels before retrying.",ephemeral=True)
-    @app_commands.command(name="noctavia-rp-finish",description="Finish private-access forum grouping and remove only verified setup-only original Noctavia RP channels")
+    @app_commands.command(name="noctavia-rp-finish",description="Finish private RP forum grouping and retire verified setup-only Noctavia rooms")
     @app_commands.default_permissions(manage_messages=True)
     async def rp_finish_command(i:discord.Interaction):
         if i.guild_id!=P.DESTINATION or i.guild is None:return await i.response.send_message("Wrong server.",ephemeral=True)
