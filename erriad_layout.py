@@ -197,6 +197,90 @@ async def create(g,client,W,actor,approval):
     print("ERRIAD LAYOUT COMPLETE",len(created),"created; existing content and order verified; no deletions",flush=True)
     return created
 
+
+# Exact category IDs returned by the approved 33-object creation at 04:01 UTC.
+# This recovery can never adopt similarly named pre-existing server resources.
+RECOVERY_CATEGORIES=(1583333238103875624,1583333249231364126,1583333260283617362,1583333268324090017)
+RECOVERY_CHILDREN=(
+    (1583333239173681233,1583333240889016401,1583333243682562108,1583333246798663750,1583333248249892926),
+    (1583333250569609256,1583333251357868214,1583333252771483648,1583333254025707632,1583333255443120288,1583333256764334212,1583333258412695675),
+    (1583333261801820220,1583333263773016175,1583333265560051794,1583333267149422642),
+    (1583333270513524749,1583333272887500832,1583333274984390728,1583333276389474315,1583333277840965764,1583333281490014238,1583333282613956659,1583333286292226222,1583333287848575013,1583333288993628200,1583333290147057664,1583333291216343203,1583333298439196743),
+)
+
+def before_order(ordered,cid,anchor):
+    if cid==anchor or cid not in ordered or anchor not in ordered:
+        raise P.ProtectedResource("invalid placement anchor")
+    new=[x for x in ordered if x!=cid]
+    new.insert(new.index(anchor),cid)
+    return new
+
+async def finish_placement(g,client,W,actor):
+    if g.id!=P.DESTINATION or not await W.A.may_import(g,actor):
+        raise P.ProtectedResource("Erriad authorized staff only")
+    newids=RECOVERY_CATEGORIES
+    newset=set(newids)
+    raw=await g._state.http.get_all_guild_channels(g.id)
+    registry,_=await signed_noctavia(g,client,W,raw)
+    noc={cid for cid,rec in registry.owned.items() if rec["kind"]=="category"}
+    if not registry.complete or newset & (noc|set(registry.protected)):
+        raise P.ProtectedResource("signed Noctavia registry does not authorize this placement")
+    live={int(c["id"]):c for c in raw}
+    for cid,children,(title,_,specs) in zip(newids,RECOVERY_CHILDREN,LAYOUT):
+        c=live.get(cid)
+        if not c or c["type"]!=4 or c["name"]!=PREFIX+title or len(children)!=len(specs):
+            raise P.ProtectedResource("approved new category missing or renamed")
+        for child_id,(key,kind) in zip(children,specs):
+            ch=live.get(child_id)
+            if not ch or int(ch.get("parent_id") or 0)!=cid or ch["type"]!=(15 if kind=="forum" else 0) or ch["name"]!=CHANNEL_PREFIX+key:
+                raise P.ProtectedResource("approved new channel missing, moved, or renamed")
+    old,at=block_order([c for c in raw if int(c["id"]) not in newset],noc)
+    desired=old[:at]+list(newids)+old[at:]
+    baseline=W.A.snapshot_channels(raw,await g.fetch_roles())
+    protected=W.protected_only(baseline,newset)
+    async def check():
+        fresh=await g._state.http.get_all_guild_channels(g.id)
+        snapshot=W.A.snapshot_channels(fresh,await g.fetch_roles())
+        P.verify_protected(protected,snapshot)
+        # The only permitted configuration difference is the relative position
+        # of the four audited new categories. Check their properties as well.
+        if set(snapshot["channels"])!=set(baseline["channels"]) or set(snapshot["roles"])!=set(baseline["roles"]):
+            raise P.ProtectedResource("server membership of resources changed")
+        for cid in newids:
+            if snapshot["channels"].get(str(cid))!=baseline["channels"].get(str(cid)):
+                raise P.ProtectedResource("new category configuration changed")
+        return fresh
+    print("ERRIAD LAYOUT FINISH START",actor,"current",[(int(c["id"]),c["position"]) for c in cats(raw)],"desired",desired,flush=True)
+    anchor=old[at]
+    # Each request targets precisely one newly created category, never the
+    # existing anchor. Re-read because Discord renumbers category positions.
+    for cid in reversed(newids):
+        attempted=set()
+        for _ in range(3):
+            ordered=[int(c["id"]) for c in cats(raw)]
+            goal=before_order(ordered,cid,anchor)
+            if ordered==goal:break
+            live={int(c["id"]):c for c in raw}
+            ap=int(live[anchor]["position"])
+            index=goal.index(cid)
+            adjusted=ap-(1 if ordered.index(cid)<ordered.index(anchor) else 0)
+            candidates=(adjusted,index,ap-1,ap)
+            position=next((pos for pos in candidates if pos>=0 and pos not in attempted),None)
+            if position is None:break
+            attempted.add(position)
+            await g._state.http.bulk_channel_update(g.id,[{"id":cid,"position":position}],reason=REASON)
+            raw=await check()
+            print("ERRIAD LAYOUT FINISH MOVED",cid,position,"order",[(int(c["id"]),c["position"]) for c in cats(raw)],flush=True)
+        ordered=[int(c["id"]) for c in cats(raw)]
+        if ordered!=before_order(ordered,cid,anchor):
+            raise P.ProtectedResource("Discord did not place the new category immediately above its anchor; no originals edited")
+        anchor=cid
+    fresh=await check()
+    if [int(c["id"]) for c in cats(fresh)]!=desired:
+        raise P.ProtectedResource("final order not verified; no originals edited")
+    print("ERRIAD LAYOUT FINISH COMPLETE 4 categories, 29 channels verified; existing server preserved",flush=True)
+    return len(newids)
+
 async def register(client,W):
     target=discord.Object(id=P.DESTINATION)
     @app_commands.command(name="erriad-layout-preview",description="Preview Lana's new additive Erriad categories without changing existing channels")
@@ -230,6 +314,20 @@ async def register(client,W):
             except Exception as e:
                 print("ERRIAD LAYOUT STOPPED",type(e).__name__,str(e),flush=True)
                 await i.followup.send("Stopped safely: "+str(e)+". No deletion performed. If some new channels exist, do not retry before reviewing.",ephemeral=True)
+    @app_commands.command(name="erriad-layout-finish",description="Position only the four already-created Erriad categories above Noctavia")
+    @app_commands.default_permissions(manage_messages=True)
+    async def finish_command(i:discord.Interaction):
+        if i.guild_id!=P.DESTINATION or i.guild is None:return await i.response.send_message("Wrong server.",ephemeral=True)
+        await i.response.defer(ephemeral=True,thinking=True)
+        if W.LOCK.locked():return await i.followup.send("Another operation is running; do not retry yet.",ephemeral=True)
+        async with W.LOCK:
+            try:
+                await finish_placement(i.guild,client,W,i.user.id)
+                await i.followup.send("Erriad is complete: four new categories, 26 forums, three text channels, above Noctavia and below the existing server. All original content and order verified unchanged.",ephemeral=True)
+            except Exception as e:
+                print("ERRIAD LAYOUT FINISH STOPPED",type(e).__name__,str(e),flush=True)
+                await i.followup.send("Placement stopped: "+str(e)+". No deletion or recreation performed.",ephemeral=True)
+    client.tree.add_command(finish_command,guild=target)
     client.tree.add_command(preview_command,guild=target)
     client.tree.add_command(create_command,guild=target)
     print("ERRIAD LAYOUT COMMANDS REGISTERED; no automatic creation",flush=True)
