@@ -1060,6 +1060,306 @@ async def audit_noctavia_clutter(g,client,W,actor):
     print("NOCTAVIA CLUTTER AUDIT COMPLETE",len(report),"groups; no writes",flush=True)
     return report
 
+
+# Noctavia uses the current Erriad RP model: a forum per coherent region or
+# institution, location references as posts, and one standalone NPC room.
+# Read Erriad channel metadata only. Never write to its channels or roles.
+RP_REORGANIZE_REASON="Staff-approved Noctavia forum layout; preserve history and permissions"
+RP_LEGACY_NAME="☾ ɴᴏᴄᴛᴀᴠɪᴀ | Legacy RP"
+RP_GROUPS=(
+    ("royal-palace","Royal Palace",(("throne-room","Throne Room"),("royal-ballroom","Royal Ballroom"),("council-chamber","Council Chamber"),("diplomatic-chambers","Diplomatic Chambers"),("private-residences","Private Residences"))),
+    ("ancient-houses","Ancient Houses",(("house-dauvren","House D’Auvren"),("house-vardonne","House Vardonne"),("house-draust","House Draust"),("house-bellecour","House Bellecour"),("house-mornavec","House Mornavec"),("house-ordelain","House Ordelain"))),
+    ("noble-society","Noble Society",(("noble-parlour","Noble Parlour"),("noble-assembly","Noble Assembly"))),
+    ("high-sanctum","High Sanctum",(("cathedral-and-temples","Cathedral & Temples"),("clerical-council","Clerical Council"),("the-inquisition","The Inquisition"))),
+    ("royal-guard","Royal Guard",(("guard-barracks","Guard Barracks"),("military-council","Military Council"))),
+    ("the-capital","The Capital",(("the-capital","The Capital"),("capital-streets","Capital Streets & Markets"),("inn-and-tavern","Inns & Taverns"))),
+    ("forest-of-ostrahn","Forest of Ostrahn",(("forest-of-ostrahn","Forest of Ostrahn"),)),
+    ("vauclaire-basin","Vauclaire Basin",(("vauclaire-basin","Vauclaire Basin"),)),
+    ("lake-orsanne","Lake Orsanne",(("lake-orsanne","Lake Orsanne"),)),
+    ("dravennic-range","Dravennic Range",(("dravennic-range","Dravennic Range"),)),
+    ("coast-of-merault","Coast of Merault",(("coast-of-merault","Coast of Merault"),)),
+    ("the-borderlands","The Borderlands",(("the-borderlands","The Borderlands"),)),
+    ("behind-the-veil","Behind the Veil",(("velvet-parlour","Velvet Parlour"),("velvet-salons","Velvet Salons"),("the-whisper-market","The Whisper Market"),("sanguine-houses","Sanguine Houses"))),
+)
+def rp_scene_tags(raw,registry):
+    # Inspect current Erriad forum metadata, not its posts, user messages or ACLs.
+    erriad_parents={int(c["id"]) for c in raw if c.get("type")==4 and int(c["id"]) not in registry.owned
+        and "erriad" in normalized(c["name"]) and "kingdom rp" in normalized(c["name"])}
+    samples=[c for c in raw if c.get("type")==15 and int(c.get("parent_id") or 0) in erriad_parents]
+    canonical={"open","open rp","open scene","closed","closed rp","closed scene","complete","completed","ongoing","active","private","public","npc","npc encounter","npc scene"}
+    tags=[]
+    for c in samples:
+        for tag in c.get("available_tags",[]):
+            name=tag.get("name","")
+            if normalized(name) in canonical and name not in tags and 0<len(name)<=20:tags.append(name)
+    if not tags:tags=["Open Scene","Closed Scene","Completed","NPC Scene"]
+    tags=["Location Guide"]+[t for t in tags if normalized(t)!="location guide"][:6]
+    print("NOCTAVIA RP MODEL",len(samples),"live Erriad RP forums; tag labels",tags,flush=True)
+    return tags
+
+async def noctavia_rp_reorganize(g,client,W,actor):
+    if g.id!=P.DESTINATION or not await W.A.may_import(g,actor):
+        raise P.ProtectedResource("authorized Equinox staff only")
+    if "COMMUNITY" not in g.features:raise P.ProtectedResource("forum creation requires Community")
+    raw=await g._state.http.get_all_guild_channels(g.id)
+    base=W.A.snapshot_channels(raw,await g.fetch_roles())
+    registry,data=await signed_noctavia(g,client,W,raw)
+    if not registry.complete:raise P.ProtectedResource("Noctavia import incomplete")
+    ids=data["channel_ids"]
+    live={int(c["id"]):c for c in raw}
+    signed_categories={rid for rid,rec in registry.owned.items() if rec=={"kind":"category","parent":None}}
+    def signed_row(key,kind):
+        rid=ids.get(key)
+        row=live.get(rid)
+        rec=registry.owned.get(rid)
+        if not row or not rec or rec.get("kind")!=kind or rid in registry.protected or row.get("type")!={"channel":0,"forum":15}[kind]:
+            return None
+        parent=int(row.get("parent_id") or 0)
+        if parent not in signed_categories or parent not in live or live[parent].get("type")!=4:
+            return None
+        return row
+    guide=signed_row("character-guide","channel")
+    dossier=signed_row("character-dossiers","forum")
+    library=signed_row("royal-library","forum")
+    bestiary=signed_row("bestiary-field-guide","forum")
+    capital=signed_row("the-capital","channel")
+    if not all((guide,dossier,library,bestiary,capital)):
+        raise P.ProtectedResource("a required Noctavia reference or public RP source is missing; no layout writes")
+    rp_candidates=[c for c in raw if c.get("type")==4 and int(c["id"]) in signed_categories and category_key(c["name"])=="Crownlands"]
+    if len(rp_candidates)!=1:raise P.ProtectedResource("Noctavia Kingdom RP category not uniquely verified")
+    rp_parent=int(rp_candidates[0]["id"])
+    discover_parent=int(guide["parent_id"])
+    tags=rp_scene_tags(raw,registry)
+    planned=[];skipped=[]
+    for slug,title,locations in RP_GROUPS:
+        sources=[]
+        for key,label in locations:
+            row=signed_row(key,"channel")
+            if not row:break
+            sources.append((key,label,row))
+        if len(sources)!=len(locations):
+            skipped.append(title+" (missing or changed location)");continue
+        # A shared forum cannot safely replicate private per-location ACLs.
+        # Keep any such group untouched, retaining its original access.
+        fingerprints={(tuple(acl_fingerprint(row.get("permission_overwrites",[]))),bool(row.get("nsfw",False))) for _,_,row in sources}
+        if len(fingerprints)!=1:
+            skipped.append(title+" (different location permissions)");continue
+        planned.append((slug,title,sources))
+    moving={int(row["id"]) for _,_,sources in planned for _,_,row in sources}
+    if moving & registry.protected:raise P.ProtectedResource("protected channel in move set")
+    protected=W.protected_only(base,moving)
+    expected={str(rid):dict(base["channels"][str(rid)]) for rid in moving}
+    async def refresh():
+        nonlocal live
+        fresh=await g._state.http.get_all_guild_channels(g.id)
+        after=W.A.snapshot_channels(fresh,await g.fetch_roles())
+        P.verify_protected(protected,after)
+        for rid,record in expected.items():
+            if after["channels"].get(rid)!=record:
+                raise P.ProtectedResource("a planned legacy location changed during the operation: "+rid)
+        live={int(c["id"]):c for c in fresh}
+        return fresh
+    # Before creating anything, reconcile only safe, exact-ID staff moves
+    # inside authenticated Noctavia categories, including already moved sources.
+    changed=False
+    for rid in moving|{int(guide["id"]),int(dossier["id"]),int(library["id"]),int(bestiary["id"]),int(capital["id"])}:
+        row=live[rid];actual=int(row["parent_id"])
+        rec=registry.owned[rid]
+        if rec.get("parent")!=actual:
+            registry.authorize(g.id,"edit",rid=rid,kind=rec["kind"],parent=actual)
+            registry.owned[rid]={"kind":rec["kind"],"parent":actual};changed=True
+    if changed:
+        await refresh()
+        await condense_receipt(g,client,W,registry,data)
+    def matches_name(row,name):
+        return normalized(row.get("name",""))==normalized(name)
+    async def get_category(cid):
+        cat=await client.fetch_channel(cid)
+        if not isinstance(cat,discord.CategoryChannel) or cat.guild.id!=g.id or registry.owned.get(cid)!={"kind":"category","parent":None}:
+            raise P.ProtectedResource("Noctavia category identity differs")
+        return cat
+    async def make_channel(key,kind,slug,parent,source,topic,scene_tags=None):
+        # Source ACL comes exclusively from an authenticated Noctavia channel.
+        name=("✦・" if kind=="forum" else "✧・")+W.v2.small(slug)
+        fid=ids.get(key)
+        if fid:
+            ch=await client.fetch_channel(fid)
+            row=live.get(fid)
+            if (not row or ch.guild.id!=g.id or not isinstance(ch,discord.ForumChannel if kind=="forum" else discord.TextChannel)
+                or registry.owned.get(fid)!={"kind":kind,"parent":ch.category_id} or ch.category_id not in signed_categories):
+                raise P.ProtectedResource("signed new layout channel identity differs: "+key)
+        else:
+            # Do not adopt lookalikes or duplicate existing manually created channels.
+            collisions=[c for c in live.values() if int(c.get("parent_id") or 0)==parent and matches_name(c,name)]
+            if collisions:raise P.ProtectedResource("unregistered matching channel exists: "+slug)
+            cat=await get_category(parent)
+            registry.authorize(g.id,"create",kind=kind,parent=parent)
+            overwrites=await resolve_overwrites(g,source.get("permission_overwrites",[]))
+            await refresh()
+            kwargs=dict(name=name,category=cat,topic=topic[:1024],overwrites=overwrites,
+                        nsfw=bool(source.get("nsfw",False)),reason=RP_REORGANIZE_REASON)
+            if kind=="forum":
+                kwargs["default_layout"]=discord.ForumLayoutType.list_view
+                if scene_tags:kwargs["available_tags"]=[discord.ForumTag(name=t) for t in scene_tags]
+                ch=await g.create_forum(**kwargs)
+            else:ch=await g.create_text_channel(**kwargs)
+            if ch.guild.id!=g.id or ch.category_id!=parent:raise P.ProtectedResource("created channel identity differs")
+            registry.record_created(g.id,ch.id,kind,parent);ids[key]=ch.id
+            await condense_receipt(g,client,W,registry,data)
+            await refresh()
+            print("NOCTAVIA RP CHANNEL CREATED",key,ch.id,flush=True)
+        row=live.get(ch.id)
+        if (not row or row["type"]!=(15 if kind=="forum" else 0) or
+            acl_fingerprint(row.get("permission_overwrites",[]))!=acl_fingerprint(source.get("permission_overwrites",[])) or
+            bool(row.get("nsfw",False))!=bool(source.get("nsfw",False))):
+            raise P.ProtectedResource("new channel ACL or age restriction differs: "+key)
+        return ch
+    async def exact_post(forum,title,body,scene=False):
+        # Reuse only a registered forum post from this exact signed forum.
+        ts={}
+        for t in await g.active_threads():
+            if t.parent_id==forum.id:ts[t.id]=t
+        async for t in forum.archived_threads(limit=None):
+            if t.parent_id!=forum.id:raise P.ProtectedResource("forum archived thread parent differs")
+            ts[t.id]=t
+        matching=[t for t in ts.values() if post_title_key(t.name)==post_title_key(title)]
+        if matching:
+            if len(matching)!=1:raise P.ProtectedResource("duplicate location title: "+title)
+            t=matching[0]
+            if registry.owned.get(t.id)!={"kind":"thread","parent":forum.id}:
+                raise P.ProtectedResource("matching post is not an authenticated setup thread: "+title)
+            m=await t.fetch_message(t.id)
+            if m.author.id!=client.user.id or m.channel.id!=t.id:
+                raise P.ProtectedResource("existing location post identity differs: "+title)
+            return t
+        registry.authorize(g.id,"create",kind="thread",parent=forum.id)
+        kwargs={}
+        if scene:
+            tag=next((tag for tag in forum.available_tags if tag.name=="Location Guide"),None)
+            if tag:kwargs["applied_tags"]=[tag]
+        result=await forum.create_thread(name=title,embed=W.guide_embed("❦  "+title,body),
+            allowed_mentions=discord.AllowedMentions.none(),reason=RP_REORGANIZE_REASON,auto_archive_duration=10080,**kwargs)
+        t=result.thread
+        if t.guild.id!=g.id or t.parent_id!=forum.id or result.message.author.id!=client.user.id:
+            raise P.ProtectedResource("new forum post identity differs")
+        registry.record_created(g.id,t.id,"thread",forum.id)
+        await condense_receipt(g,client,W,registry,data)
+        print("NOCTAVIA RP POST CREATED",forum.id,t.id,title,flush=True)
+        return t
+    # Create the navigation and roster channels inside the existing
+    # character category instead of multiplying categories.
+    discover=await make_channel("discover-noctavia","channel","discover-noctavia",discover_parent,guide,
+        "Your first stop in Noctavia: read the lore, create a character, find registries and navigate roleplay.")
+    rosters=await make_channel("noctavia-rosters","forum","rosters",discover_parent,dossier,
+        "A concise directory of royal, noble, clergy, guard, guild and character records. Follow the canonical registries.")
+    npc=await make_channel("noctavia-npc-encounters","channel","npc-encounters",rp_parent,capital,
+        "Dedicated Noctavia NPC bot encounters. Use the location forums for ordinary roleplay.")
+    def link(key):
+        cid=ids.get(key)
+        if cid and cid in live and cid in registry.owned and cid not in registry.protected:return f"<#{cid}>"
+        return ""
+    forums={};forum_titles={};completed_sources=[]
+    for slug,title,sources in planned:
+        try:
+            forum=await make_channel("rp-forum-"+slug,"forum",slug,rp_parent,sources[0][2],
+                title+" · Create a separate scene post; choose a scene status and include location and participants. Existing scene history remains available from the location references.",tags)
+            for key,label,row in sources:
+                # Topic only, from the original Noctavia location. No member
+                # writing is copied out of any channel.
+                topic=(row.get("topic") or "").strip() or next((values[key] for values in W.A.locations.LOCATIONS.values() if key in values),"A location in Noctavia.")
+                body=topic+f"\n\n**Writing here**\nCreate a new forum post for your scene. Include its specific location, participants, scene status, and any boundaries. Do not dictate other players' actions.\n\n**Original location & existing scene history**\n<#{row['id']}>"
+                await exact_post(forum,label,body,scene=True)
+        except P.ProtectedResource as exc:
+            # Name collisions/permission mismatches never grant permission
+            # to remove the original rooms. Abort on concurrent edits.
+            raise P.ProtectedResource("forum group "+title+": "+str(exc))
+        forums[slug]=forum;forum_titles[slug]=title
+        completed_sources.extend((key,row) for key,_,row in sources)
+    # Directory posts point to canonical registries, not duplicate slot lists.
+    # Private locations are not copied into public reference posts.
+    await exact_post(rosters,"Royal Family & Available Positions",
+        "The Sacred Twelve are the only playable royal dignities. Their availability is maintained in "+link("royal-registry")+". Consult "+link("character-guide")+" before submitting a claim.")
+    houses=forums.get("ancient-houses")
+    await exact_post(rosters,"Ancient Houses",
+        "The established noble lineages include House D’Auvren, Vardonne, Draust, Bellecour, Mornavec and Ordelain. Submit noble characters and any proposed house additions through the ordinary character review process. "+
+        ("Roleplay and location references: <#"+str(houses.id)+">." if houses else "Private house locations remain in their existing permission-restricted channels.")+
+        "\n\nRead the constitutional lore in "+link("royal-library")+".")
+    await exact_post(rosters,"High Sanctum & Clergy",
+        "The Eight Divine Colleges serve the High Sanctum. The identities of serving clergy and prelates are confirmed through staff-reviewed character records; no titles are automatically claimed. "+link("character-dossiers")+" · "+link("royal-library")+".")
+    await exact_post(rosters,"Royal Guard",
+        "Royal and provincial military appointments are confirmed through approved character profiles and staff. "+link("character-dossiers")+" · "+link("royal-library")+".")
+    await exact_post(rosters,"Guilds & Organizations",
+        "Browse established associations and the guild registry in "+link("guilds-and-organizations")+". Submit proposals in "+link("organization-proposals")+".")
+    await exact_post(rosters,"Character Directory",
+        "Approved character profiles live in "+link("character-dossiers")+". Start with "+link("character-guide")+" and submit your sheet in "+link("character-applications")+".")
+    # Move only the exact original Noctavia location channels whose new
+    # forum and guide posts now exist. Keep original IDs, writing and ACLs.
+    moved=0
+    if completed_sources:
+        candidates=[c for c in live.values() if c.get("type")==4 and matches_name(c,RP_LEGACY_NAME)]
+        if candidates:
+            if len(candidates)!=1 or int(candidates[0]["id"]) not in signed_categories:
+                raise P.ProtectedResource("legacy category name belongs to an unregistered resource")
+            legacy=await get_category(int(candidates[0]["id"]))
+        else:
+            staff=signed_row("staff-desk","channel")
+            if not staff:raise P.ProtectedResource("staff reference unavailable for legacy category")
+            registry.authorize(g.id,"create",kind="category")
+            legacy=await g.create_category(RP_LEGACY_NAME,overwrites=await resolve_overwrites(g,staff.get("permission_overwrites",[])),reason=RP_REORGANIZE_REASON)
+            if legacy.guild.id!=g.id:raise P.ProtectedResource("legacy category guild differs")
+            registry.record_created(g.id,legacy.id,"category");signed_categories.add(legacy.id)
+            await condense_receipt(g,client,W,registry,data);await refresh()
+            print("NOCTAVIA RP LEGACY CREATED",legacy.id,flush=True)
+        for key,source in completed_sources:
+            rid=int(source["id"])
+            current=live.get(rid)
+            if not current:raise P.ProtectedResource("legacy source disappeared: "+key)
+            if int(current.get("parent_id") or 0)==legacy.id:continue
+            if registry.owned.get(rid)!={"kind":"channel","parent":int(current.get("parent_id") or 0)}:
+                raise P.ProtectedResource("legacy source parent changed: "+key)
+            registry.authorize(g.id,"edit",rid=rid,kind="channel",parent=legacy.id)
+            await refresh()
+            pos=max((int(row.get("position",0)) for row in live.values() if int(row.get("parent_id") or 0)==legacy.id),default=-1)+1
+            await g._state.http.bulk_channel_update(g.id,[{"id":rid,"parent_id":legacy.id,"position":pos,"lock_permissions":False}],reason=RP_REORGANIZE_REASON)
+            expected[str(rid)]["parent_id"]=str(legacy.id)
+            await refresh()
+            registry.owned[rid]={"kind":"channel","parent":legacy.id}
+            await condense_receipt(g,client,W,registry,data)
+            moved+=1
+            print("NOCTAVIA RP ORIGINAL PRESERVED",rid,key,"legacy",legacy.id,flush=True)
+    # Directory is the single public entry point. No unrelated messages are edited.
+    body=("Welcome to Noctavia, the independent kingdom of ancient bloodlines and the Eight Old Gods. "
+        "Its courts, guilds, sanctuaries and wild landscapes are home to mortal and long-lived peoples alike.\n\n"
+        "**Start here**\n"+link("royal-library")+" · "+link("character-guide")+" · "+link("character-applications")+"\n\n"
+        "**Explore the realm**\n"+link("races-and-species")+" · "+link("bestiary-field-guide")+" · "+link("guilds-and-organizations")+"\n\n"
+        "**Registries & people**\n"+f"<#{rosters.id}> · "+link("royal-registry")+" · "+link("character-dossiers")+"\n\n"
+        "**Roleplay**\nChoose a location forum, open a post for your scene and tag its status. Use "+f"<#{npc.id}>"+" for NPC bots.\n"+
+        "\n".join(f"• {forum_titles[slug]} — <#{f.id}>" for slug,f in forums.items())+
+        "\n\nExisting location histories are preserved; the new location guides link back to them. Private scenes keep their existing permissions.")
+    existing=[]
+    for mid,rec in registry.owned.items():
+        if rec!={"kind":"message","parent":discover.id}:continue
+        try:m=await discover.fetch_message(mid)
+        except discord.NotFound:continue
+        if m.author.id==client.user.id and m.channel.id==discover.id and any(e.title=="☾  Discover Noctavia" for e in m.embeds):existing.append(m)
+    if len(existing)>1:raise P.ProtectedResource("duplicate Discover directory messages")
+    if not existing:
+        registry.authorize(g.id,"create",kind="message",parent=discover.id)
+        msg=await discover.send(embed=W.guide_embed("☾  Discover Noctavia",body),allowed_mentions=discord.AllowedMentions.none())
+        if msg.channel.id!=discover.id or msg.author.id!=client.user.id:raise P.ProtectedResource("directory message identity differs")
+        registry.record_created(g.id,msg.id,"message",discover.id)
+        await condense_receipt(g,client,W,registry,data)
+    else:
+        m=existing[0]
+        # Only refresh the bot's known directory embed, preserving other content.
+        registry.authorize(g.id,"edit",rid=m.id,kind="message",parent=discover.id)
+        embeds=[W.guide_embed("☾  Discover Noctavia",body) if e.title=="☾  Discover Noctavia" else e.copy() for e in m.embeds]
+        await m.edit(embeds=embeds,allowed_mentions=discord.AllowedMentions.none())
+    await refresh()
+    print("NOCTAVIA RP REORGANIZE COMPLETE","forums",len(forums),"legacy moves",moved,"preserved groups",skipped,
+        "discover",discover.id,"rosters",rosters.id,"npc",npc.id,flush=True)
+    return discover.id,rosters.id,npc.id,len(forums),moved,skipped
+
 async def register(client,W):
     target=discord.Object(id=P.DESTINATION)
     @app_commands.command(name="erriad-layout-preview",description="Preview Lana's new additive Erriad categories without changing existing channels")
@@ -1194,6 +1494,21 @@ async def register(client,W):
             except Exception as e:
                 print("NOCTAVIA CLUTTER AUDIT STOPPED",type(e).__name__,str(e),flush=True)
                 await i.followup.send("Audit stopped: "+str(e)+". No writes.",ephemeral=True)
+    @app_commands.command(name="noctavia-rp-forums",description="Organize Noctavia RP like Erriad, create Discover and rosters, and preserve original scene channels")
+    @app_commands.default_permissions(manage_messages=True)
+    async def rp_forums_command(i:discord.Interaction):
+        if i.guild_id!=P.DESTINATION or i.guild is None:return await i.response.send_message("Wrong server.",ephemeral=True)
+        await i.response.defer(ephemeral=True,thinking=True)
+        if W.LOCK.locked():return await i.followup.send("Another operation is running; retry after it completes.",ephemeral=True)
+        async with W.LOCK:
+            try:
+                did,rid,nid,count,moved,skipped=await noctavia_rp_reorganize(i.guild,client,W,i.user.id)
+                await i.followup.send(f"**Noctavia reorganized.**\nDiscover: <#{did}>\nRosters: <#{rid}>\nNPC encounters: <#{nid}>\n{count} related location forums verified; {moved} original channels moved to Legacy RP with their original IDs, history and permissions. No channels or messages deleted. Erriad unchanged."+
+                    ("\nKept separate for safety: "+ "; ".join(skipped)+". Private or differently restricted channels were not combined." if skipped else ""),ephemeral=True)
+            except Exception as e:
+                print("NOCTAVIA RP REORGANIZE STOPPED",type(e).__name__,str(e),flush=True)
+                await i.followup.send("Noctavia reorganization paused: "+str(e)+". No deletions. Existing history remains intact; review the new channels before retrying.",ephemeral=True)
+    client.tree.add_command(rp_forums_command,guild=target)
     client.tree.add_command(clutter_command,guild=target)
     client.tree.add_command(species_command,guild=target)
     client.tree.add_command(condense_preview_command,guild=target)
