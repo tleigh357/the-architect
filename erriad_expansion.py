@@ -18,26 +18,20 @@ def category_name(index):
     return "〘 "+v2.small("NOCTAVIA — "+name)+" 〙"
 
 def snapshot_channels(channels,roles):
-    # Do not read messages, member assignments or private content.
-    cdata={}; rdata={}; orders={}
-    for c in channels:
-        over=sorted((r.id,*[b.value for b in p.pair()]) for r,p in c.overwrites.items())
-        tags=[(t.id,t.name,t.moderated,str(t.emoji or "")) for t in getattr(c,"available_tags",[])]
-        cdata[str(c.id)]={"type":str(c.type),"name":c.name,"parent":getattr(c,"category_id",None),
-            "topic":getattr(c,"topic",None),"nsfw":getattr(c,"nsfw",False),
-            "slowmode":getattr(c,"slowmode_delay",None),"thread_slowmode":getattr(c,"default_thread_slowmode_delay",None),
-            "default_auto_archive":getattr(c,"default_auto_archive_duration",None),
-            "layout":str(getattr(c,"default_layout",None)),"sort_order":str(getattr(c,"default_sort_order",None)),
-            "bitrate":getattr(c,"bitrate",None),"user_limit":getattr(c,"user_limit",None),
-            "flags":getattr(getattr(c,"flags",None),"value",None),
-            "overwrites":over,"tags":tags}
-    # The existing relative order must remain unchanged even if Discord
-    # assigns new position numbers to insert a newly created resource.
-    groups={}
-    for c in channels:
-        key="channels:"+str(getattr(c,"category_id",None))+":"+str(c.type)
-        groups.setdefault(key,[]).append(c)
-    for k,items in groups.items():orders[k]=[c.id for c in sorted(items,key=lambda c:(c.position,c.id))]
+    # Preserve unknown/new channel types as raw REST records instead of
+    # asking discord.py to instantiate a potentially unsupported class.
+    # Exclude volatile message/activity counters only, not configuration.
+    cdata={};rdata={};orders={};groups={}
+    transient={"last_message_id","last_pin_timestamp","message_count","member_count","total_message_sent","position"}
+    for raw in channels:
+        cid=str(raw["id"])
+        stable={k:v for k,v in raw.items() if k not in transient}
+        if "permission_overwrites" in stable:
+            stable["permission_overwrites"]=sorted(stable["permission_overwrites"],key=lambda x:(str(x["id"]),str(x["type"])))
+        cdata[cid]=stable
+        key="channels:"+str(raw.get("parent_id"))+":"+str(raw["type"])
+        groups.setdefault(key,[]).append(raw)
+    for k,items in groups.items():orders[k]=[int(c["id"]) for c in sorted(items,key=lambda c:(c.get("position",0),int(c["id"])))]
     for r in roles:
         rdata[str(r.id)]={"name":r.name,"permissions":r.permissions.value,"color":r.colour.value,
             "hoist":r.hoist,"mentionable":r.mentionable,"managed":r.managed}
@@ -49,7 +43,7 @@ async def preview(client,destination):
         raise policy.ProtectedResource("wrong destination")
     source=client.get_guild(SOURCE)
     if source is None or source.id!=SOURCE:raise RuntimeError("source unavailable")
-    dest_ch=await destination.fetch_channels()
+    dest_ch=await destination._state.http.get_all_guild_channels(destination.id)
     dest_roles=await destination.fetch_roles()
     src_ch=await source.fetch_channels()
     src_roles=await source.fetch_roles()
@@ -80,7 +74,7 @@ async def preview(client,destination):
         newroles.append("Noctavia · "+("Access" if name=="Rules Accepted" else name))
     total_new=len(categories)+sum(len(c["channels"]) for c in categories)
     blockers=[]
-    existing_names={c.name.casefold() for c in dest_ch}
+    existing_names={str(c.get("name","")).casefold() for c in dest_ch}
     existing_roles={r.name.casefold() for r in dest_roles}
     if any(c["name"].casefold() in existing_names for c in categories):blockers.append("matching expansion category already exists; never adopt by name")
     if any(r.casefold() in existing_roles for r in newroles):blockers.append("matching expansion role already exists; never adopt by name")
@@ -109,7 +103,7 @@ async def audit(client):
         base,plan=await preview(client,destination)
         print("ERRIAD AUDIT VERIFIED",destination.id,"owner",destination.owner_id,
               "protected channels",len(base["channels"]),"protected roles",len(base["roles"]),
-              "category count",sum(v["type"]=="category" for v in base["channels"].values()),
+              "category count",sum(v["type"]==4 for v in base["channels"].values()),
               "channel types",dict(Counter(v["type"] for v in base["channels"].values())),
               "baseline",plan["baseline_digest"],flush=True)
         for row in plan["categories"]:
