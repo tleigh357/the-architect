@@ -63,7 +63,12 @@ def choose_source(old_categories,original_categories,suffix):
     current=source_matches(old_categories,suffix)
     if len(current)>1:raise P.ProtectedResource("ambiguous live permission source: "+suffix)
     if current:return current[0],"live"
-    return source_for(original_categories,suffix),"signed original snapshot"
+    original=source_matches(original_categories,suffix)
+    if len(original)>1:raise P.ProtectedResource("ambiguous signed permission source: "+suffix)
+    if original:return original[0],"signed original snapshot"
+    # Legacy category was removed or renamed before our pre-import snapshot.
+    # Use the surviving Erriad lore access gate, never a broad open-world gate.
+    return source_for(old_categories,"kingdom lore & information"),"fallback Erriad lore access; staff must review posting permissions"
 
 async def preview(g,client,W):
     if g.id!=P.DESTINATION:raise P.ProtectedResource("wrong guild")

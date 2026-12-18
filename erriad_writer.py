@@ -345,6 +345,10 @@ async def perform(g,client,actor_id,expected):
         newcat=await w.category(cat_spec["name"],access)
         for spec in cat_spec["channels"]:
             await w.channel(newcat,spec,resource_access(spec,w.roles))
+    return await publish_and_finalize(w,docs)
+
+async def publish_and_finalize(w,docs):
+    plan=w.plan
     registry=w.channels["royal-registry"]
     roster=royal.embeds()
     for e,color in zip(roster,(CLARET,CRIMSON,BLACK_WINE,ROSE)):e.colour=discord.Colour(color)
@@ -676,6 +680,8 @@ async def register(client):
     import sys
     import erriad_layout
     await erriad_layout.register(client,sys.modules[__name__])
+    import erriad_resume
+    await erriad_resume.register(client,sys.modules[__name__])
     await client.tree.sync(guild=TARGET)
     print("ERRIAD OWNER AND DESIGNATED MODERATOR COMMANDS READY; no automatic import",flush=True)
 

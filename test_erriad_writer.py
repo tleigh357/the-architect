@@ -18,6 +18,7 @@ modules={"discord":stub,"discord.app_commands":stub.app_commands,
 with patch.dict(sys.modules,modules):
     W=importlib.import_module("erriad_writer")
     L=importlib.import_module("erriad_layout")
+    R=importlib.import_module("erriad_resume")
 
 class AdapterTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -96,6 +97,27 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         source,origin=L.choose_source([], [old], "inhabitants")
         self.assertEqual(source,old)
         self.assertEqual(origin,"signed original snapshot")
+    def test_missing_permissions_source_uses_erriad_not_open_world(self):
+        lore={"name":"Fantasy ┆ ᴋɪɴɢᴅᴏᴍ ʟᴏʀᴇ & ɪɴꜰᴏʀᴍᴀᴛɪᴏɴ","id":"101"}
+        source,origin=L.choose_source([lore], [], "kingdom rp")
+        self.assertEqual(source,lore)
+        self.assertIn("fallback Erriad lore access",origin)
+    def test_resume_uses_only_signed_owned_channel_ids(self):
+        r=self.w.r
+        r.record_created(P.DESTINATION,100,"category")
+        r.record_created(P.DESTINATION,101,"channel",100)
+        r.record_created(P.DESTINATION,102,"role")
+        plan={"categories":[{"name":"Noctavia","channels":[{"name":"scene","key":"scene","type":"text"}]}],
+              "roles":[{"name":"Noctavia · Access"}]}
+        snapshot={"channels":{"100":{"id":"100","type":4,"name":"Noctavia"},"101":{"id":"101","type":0,"name":"scene","parent_id":"100"}},
+            "roles":{"102":{"name":"Noctavia · Access","permissions":0,"managed":False}}}
+        data={"role_ids":{"Noctavia · Access":102},"channel_ids":{"scene":101}}
+        self.assertEqual(R.owned_maps(snapshot,r,data,plan),({"Noctavia":100},{"Noctavia · Access":102},{"scene":101}))
+        snapshot["channels"]["103"]={"id":"103","type":4,"name":"Noctavia"}
+        with self.assertRaises(P.ProtectedResource):R.owned_maps(snapshot,r,data,plan)
+        del snapshot["channels"]["103"]
+        snapshot["channels"]["101"]["parent_id"]="10"
+        with self.assertRaises(P.ProtectedResource):R.owned_maps(snapshot,r,data,plan)
     async def test_create_in_existing_category_refused(self):
         old=types.SimpleNamespace(id=10)
         with self.assertRaises(P.ProtectedResource):
