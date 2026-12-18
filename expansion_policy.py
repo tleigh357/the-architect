@@ -11,6 +11,16 @@ import json
 SOURCE = 1581471008999608504
 DESTINATION = 1572730425644814546
 VERSION = 1
+# Explicit, live-audited human staff roles in Erriad only.
+# The similarly named Modern role and Bots & Apps role are intentionally excluded.
+ERRIAD_STAFF = {
+    1575313148066398300: "𓂃 The Claw",
+    1574266101708099665: "𓂃 The Rose",
+    1573891218885054535: "𓂃 Storybug 𓆩♡𓆪",
+}
+def existing_staff_role(role_id, name, *, managed, administrator, manage_messages, moderate_members):
+    return (role_id in ERRIAD_STAFF and ERRIAD_STAFF[role_id]==name and not managed and
+            (administrator or (manage_messages and moderate_members)))
 KINDS = frozenset({"category", "channel", "forum", "role", "thread", "message"})
 
 class ProtectedResource(RuntimeError):

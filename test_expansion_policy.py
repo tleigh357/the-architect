@@ -47,6 +47,14 @@ class GuardTests(unittest.TestCase):
         a["order"]["category"]=[10,11,100]
         a["channels"]["10"]={"name":"Changed"}
         with self.assertRaises(ProtectedResource):verify_protected(b,a)
+    def test_moderator_roles_explicit(self):
+        for rid,name in ERRIAD_STAFF.items():
+            self.assertTrue(existing_staff_role(rid,name,managed=False,administrator=False,manage_messages=True,moderate_members=True))
+            self.assertFalse(existing_staff_role(rid,name,managed=True,administrator=True,manage_messages=True,moderate_members=True))
+            self.assertFalse(existing_staff_role(rid,"Renamed",managed=False,administrator=True,manage_messages=True,moderate_members=True))
+            self.assertFalse(existing_staff_role(rid,name,managed=False,administrator=False,manage_messages=False,moderate_members=False))
+        for rid,name in [(1572769264178302986,"Bots & Apps"),(1573027213496819873,"Modern"),(1,"𓂃 The Rose")]:
+            self.assertFalse(existing_staff_role(rid,name,managed=False,administrator=True,manage_messages=True,moderate_members=True))
     def test_forged_owned_protected(self):
         with self.assertRaises(ProtectedResource): Ownership(DESTINATION,frozenset({10}),{10:{"kind":"category","parent":None}},True)
 if __name__=="__main__": unittest.main()

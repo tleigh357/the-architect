@@ -28,6 +28,19 @@ THEME={"name":"Blackened Burgundy","claret":0x722638,"crimson":0xA3354C,
        "black_wine":0x2B1421,"charcoal":0x211C23,"antique_rose":0x9D596B}
 
 
+def staff_roles(roles):
+    return [r for r in roles if policy.existing_staff_role(r.id,r.name,managed=r.managed,
+        administrator=r.permissions.administrator,manage_messages=r.permissions.manage_messages,
+        moderate_members=r.permissions.moderate_members)]
+
+async def may_import(g,actor_id):
+    if g.id!=DESTINATION:return False
+    if actor_id==g.owner_id:return True
+    member=await g.fetch_member(actor_id)
+    if member.bot:return False
+    eligible={r.id for r in staff_roles(await g.fetch_roles())}
+    return bool(eligible & {r.id for r in member.roles})
+
 def category_name(index):
     name=v2.CATS[index][0].split(" ── ",1)[1]
     return "〘 "+v2.small("NOCTAVIA — "+name)+" 〙"
@@ -131,6 +144,9 @@ async def preview(client,destination):
     newroles=[{"name":name,"color":ROLE_COLOR.get(name.removeprefix("Noctavia · "),0xB16B7F)} for name in role_map]
     total_new=len(categories)+sum(len(c["channels"]) for c in categories)
     blockers=[]
+    moderator_roles=staff_roles(dest_roles)
+    if {r.id for r in moderator_roles}!=set(policy.ERRIAD_STAFF):
+        blockers.append("an explicitly designated Erriad moderator role changed or is missing")
     existing_names={str(c.get("name","")).casefold() for c in dest_ch}
     existing_roles={r.name.casefold() for r in dest_roles}
     if any(c["name"].casefold() in existing_names for c in categories):blockers.append("matching expansion category already exists; never adopt by name")
@@ -147,6 +163,7 @@ async def preview(client,destination):
     volumes=await public_manuscripts(source,client,src_ch)
     plan={"version":1,"destination":DESTINATION,"source":SOURCE,
           "baseline_digest":policy.digest(base),"theme":THEME,"categories":categories,"roles":newroles,
+          "moderators":[{"id":r.id,"name":r.name,"administrator":r.permissions.administrator} for r in sorted(moderator_roles,key=lambda r:r.id)],
           "manuscripts":volumes,"new_channel_count":total_new,"blockers":blockers}
     return base,plan
 
@@ -156,15 +173,8 @@ async def audit(client):
         print("ERRIAD AUDIT WAITING bot not in configured destination; zero writes",flush=True)
         return
     try:
-        # Role names/IDs and permission masks only; never list private membership.
-        for role in await destination.fetch_roles():
-            if role.managed or role.is_default():continue
-            perms=role.permissions
-            if (perms.administrator or perms.manage_messages or perms.moderate_members or perms.manage_channels or perms.manage_roles or perms.kick_members or perms.ban_members or
-                any(word in scenes.canonical(role.name) for word in ("mod","staff","admin"))):
-                print("ERRIAD MODERATOR CANDIDATE",role.id,repr(role.name),"admin",perms.administrator,"moderation",perms.manage_messages,perms.moderate_members,
-                      "manage channels",perms.manage_channels,"manage roles",perms.manage_roles,flush=True)
         base,plan=await preview(client,destination)
+        print("ERRIAD DELEGATED MODERATOR ROLES",[(r["id"],r["name"]) for r in plan["moderators"]],flush=True)
         print("ERRIAD AUDIT VERIFIED",destination.id,"owner",destination.owner_id,
               "protected channels",len(base["channels"]),"protected roles",len(base["roles"]),
               "category count",sum(v["type"]==4 for v in base["channels"].values()),
@@ -175,6 +185,6 @@ async def audit(client):
         print("ERRIAD PREVIEW COMPLETE","new categories",len(plan["categories"]),"new channels including categories",plan["new_channel_count"],
               "new roles",len(plan["roles"]),"manuscripts",len(plan["manuscripts"]),
               "blockers",plan["blockers"],"digest",policy.digest(plan),"writes",0,
-              "No writes at startup; separate owner approval required",flush=True)
+              "No writes at startup; owner or explicitly designated moderator confirmation required",flush=True)
     except Exception as exc:
         print("ERRIAD AUDIT BLOCKED",type(exc).__name__,str(exc),"zero writes",flush=True)

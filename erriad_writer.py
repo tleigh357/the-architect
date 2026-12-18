@@ -1,4 +1,4 @@
-"""Explicit server-owner-approved, additive import. Never invoked at startup."""
+"""Explicit approved additive import by Erriad owner or named moderator roles. Never invoked at startup."""
 import asyncio
 import hashlib
 import hmac
@@ -17,7 +17,7 @@ import redesign_noctavia as v2
 DEST=P.DESTINATION
 TARGET=discord.Object(id=DEST)
 MENTIONS=discord.AllowedMentions.none()
-REASON="Erriad owner-approved Noctavia expansion; new resources only"
+REASON="Erriad approved Noctavia expansion; new resources only"
 CONTROL_NAME="✧・ᴇxᴘᴀɴꜱɪᴏɴ-ᴄᴏɴᴛʀᴏʟ"
 FILENAME="Noctavia-Expansion-Registry.json"
 CONTROL_MARK="Noctavia protected registry • "
@@ -61,7 +61,7 @@ def unpack(raw):
 
 class Writer:
     """Only methods below can perform writes. No delete, role changes, or moves."""
-    def __init__(self,g,client,baseline,plan):
+    def __init__(self,g,client,baseline,plan,moderators=()):
         if g.id!=DEST or plan["destination"]!=DEST or plan["source"]!=P.SOURCE:
             raise P.ProtectedResource("wrong scope")
         if plan["blockers"] or P.digest(baseline)!=plan["baseline_digest"]:
@@ -69,6 +69,9 @@ class Writer:
         self.g=g;self.client=client;self.baseline=baseline;self.plan=plan
         self.r=P.Ownership(g.id,frozenset(int(x) for section in ("channels","roles") for x in baseline[section]))
         self.control=None;self.roles={};self.channels={}
+        self.moderators=tuple(moderators)
+        if {r.id for r in self.moderators}!={r["id"] for r in plan.get("moderators",[])}:
+            raise P.ProtectedResource("moderator access differs from preview")
         self.plan_hash=P.digest(plan)
     async def verify(self):
         P.verify_protected(self.baseline,await raw_snapshot(self.g))
@@ -90,10 +93,18 @@ class Writer:
         check=await self.control.fetch_message(m.id)
         if check.author.id!=self.client.user.id or len(check.attachments)!=1 or await check.attachments[0].read()!=raw:
             raise P.ProtectedResource("durable receipt readback failed")
-    def perms(self,access=None):
+    def perms(self,access=None,*,moderators=True):
         permission={self.g.default_role:discord.PermissionOverwrite(view_channel=False),
                     self.g.me:discord.PermissionOverwrite(view_channel=True,read_message_history=True,send_messages=True,
                          send_messages_in_threads=True,embed_links=True,attach_files=True,create_public_threads=True,manage_threads=True)}
+        # Existing moderator roles are used solely in explicit overwrites on
+        # newly created resources. We never edit the role object or assign it.
+        # Administrators already bypass Discord channel overwrites.
+        if moderators:
+            for r in self.moderators:
+                if not r.permissions.administrator:
+                    permission[r]=discord.PermissionOverwrite(view_channel=True,read_message_history=True,
+                        send_messages=True,send_messages_in_threads=True,create_public_threads=True)
         for name,flags in (access or {}).items():
             role=self.roles.get(name)
             if role is None or role.id not in self.r.owned:raise P.ProtectedResource("role not created by expansion")
@@ -125,7 +136,7 @@ class Writer:
         raw=await self.g._state.http.get_all_guild_channels(DEST)
         if any(str(x.get("parent_id"))==str(category.id) and str(x.get("name","")).casefold()==spec["name"].casefold() for x in raw):
             raise P.ProtectedResource("channel name collision; not adopting an existing channel")
-        expected=self.perms(access)
+        expected=self.perms(access,moderators=spec["key"]!="expansion-control")
         kw=dict(name=spec["name"],category=category,overwrites=expected,reason=REASON,
                 topic=spec.get("topic") or "",nsfw=bool(spec.get("nsfw",False)))
         if kind=="forum":
@@ -170,8 +181,9 @@ class Writer:
         await self.receipt()
         return thread
 
-async def perform(g,client,owner_id,expected):
-    if g.id!=DEST or owner_id!=g.owner_id:raise P.ProtectedResource("only the Erriad owner may approve")
+async def perform(g,client,actor_id,expected):
+    if g.id!=DEST or not await A.may_import(g,actor_id):
+        raise P.ProtectedResource("only Erriad owner or designated moderators may approve")
     baseline,plan=await A.preview(client,g)
     if plan["blockers"] or not hmac.compare_digest(P.digest(plan),expected):
         raise P.ProtectedResource("preview changed or blocked; run a new preview")
@@ -179,13 +191,13 @@ async def perform(g,client,owner_id,expected):
     docs=await A.public_manuscripts(source,client,await source.fetch_channels(),include_bytes=True)
     if {k:{a:b for a,b in v.items() if a!="data"} for k,v in docs.items()}!=plan["manuscripts"]:
         raise P.ProtectedResource("manuscripts changed after preview")
-    w=Writer(g,client,baseline,plan)
+    w=Writer(g,client,baseline,plan,A.staff_roles(await g.fetch_roles()))
     admin=plan["categories"][-1]
     c=await w.category(admin["name"])
     control_spec=next(x for x in admin["channels"] if x["key"]=="expansion-control")
     w.control=await w.channel(c,control_spec)
     await w.receipt()
-    print("ERRIAD IMPORT STARTED owner approved digest",expected,flush=True)
+    print("ERRIAD IMPORT STARTED authorized actor",actor_id,"approved digest",expected,flush=True)
     for spec in plan["roles"]:await w.role(spec)
     staff={"view_channel":True,"read_message_history":True,"send_messages":True,"send_messages_in_threads":True,
            "create_public_threads":True}
@@ -271,7 +283,7 @@ async def registry_for(g,client):
 
 async def allowed_editor(i,registry,data):
     if i.guild_id!=DEST or i.guild is None:raise P.ProtectedResource("wrong guild")
-    if i.user.id==i.guild.owner_id:return
+    if await A.may_import(i.guild,i.user.id):return
     role_id=data["role_ids"].get("Noctavia · Staff")
     if registry.owned.get(role_id,{}).get("kind")!="role":raise P.ProtectedResource("staff role not owned")
     member=await i.guild.fetch_member(i.user.id)
@@ -279,27 +291,31 @@ async def allowed_editor(i,registry,data):
 
 async def register(client):
     if client.get_guild(DEST) is None:return
-    @app_commands.command(name="noctavia-preview",description="Owner-only read-only Noctavian expansion preview")
+    @app_commands.command(name="noctavia-preview",description="Erriad staff-only read-only Noctavian expansion preview")
+    @app_commands.default_permissions(manage_messages=True)
     async def preview_command(i:discord.Interaction):
-        if i.guild_id!=DEST or i.guild is None or i.user.id!=i.guild.owner_id:
-            return await i.response.send_message("Only Erriad's server owner may review this import.",ephemeral=True)
+        if i.guild_id!=DEST or i.guild is None:
+            return await i.response.send_message("Wrong server.",ephemeral=True)
         await i.response.defer(ephemeral=True,thinking=True)
         try:
+            if not await A.may_import(i.guild,i.user.id):return await i.followup.send("Only Erriad owner or designated moderators may review.",ephemeral=True)
             _,plan=await A.preview(client,i.guild)
             details="\n".join(f"• {c['name']} — {len(c['channels'])} channels" for c in plan["categories"])
             await i.followup.send("**Read-only preview; no change made.**\n"+details+
                 f"\nNew non-privileged roles: {len(plan['roles'])}. Manuscripts: {len(plan['manuscripts'])}.\n"
-                +"Blockers: "+("; ".join(plan["blockers"]) or "none")+
+                +"Delegated moderators: "+", ".join(r["name"] for r in plan["moderators"])+"\nBlockers: "+("; ".join(plan["blockers"]) or "none")+
                 "\nApproval digest: `"+P.digest(plan)+"`\nRun /noctavia-import with this exact digest only if you approve the attached plan.",
                 file=discord.File(io.BytesIO(P.canonical(plan)),filename="Noctavia-Expansion-Preview.json"),ephemeral=True)
         except Exception as exc:await i.followup.send("Preview blocked: "+type(exc).__name__+"; no writes.",ephemeral=True)
 
-    @app_commands.command(name="noctavia-import",description="Owner-only create-only Noctavia import; requires preview digest")
+    @app_commands.command(name="noctavia-import",description="Erriad staff create-only Noctavia import; requires preview digest")
     @app_commands.describe(approval_digest="Paste the full digest from the reviewed preview")
+    @app_commands.default_permissions(manage_messages=True)
     async def import_command(i:discord.Interaction,approval_digest:str):
-        if i.guild_id!=DEST or i.guild is None or i.user.id!=i.guild.owner_id:
-            return await i.response.send_message("Only Erriad's server owner can approve.",ephemeral=True)
+        if i.guild_id!=DEST or i.guild is None:
+            return await i.response.send_message("Wrong server.",ephemeral=True)
         await i.response.defer(ephemeral=True,thinking=True)
+        if not await A.may_import(i.guild,i.user.id):return await i.followup.send("Only Erriad owner or designated moderators may approve.",ephemeral=True)
         if LOCK.locked():return await i.followup.send("An expansion operation is already running.",ephemeral=True)
         async with LOCK:
             try:
@@ -463,4 +479,4 @@ async def register(client):
 
     for command in (preview_command,import_command,edit_location,edit_lore,royal_slot,edit_category,edit_role):client.tree.add_command(command,guild=TARGET)
     await client.tree.sync(guild=TARGET)
-    print("ERRIAD OWNER APPROVAL COMMANDS READY; no automatic import",flush=True)
+    print("ERRIAD OWNER AND DESIGNATED MODERATOR COMMANDS READY; no automatic import",flush=True)

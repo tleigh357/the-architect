@@ -54,9 +54,31 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.g.create_role.assert_not_awaited()
     async def test_protected_id_in_creation_receipt_refused(self):
         with self.assertRaises(P.ProtectedResource):self.w.own(types.SimpleNamespace(id=10,guild=self.g),"category")
-    async def test_import_requires_owner(self):
+    async def test_import_requires_authorized_staff(self):
+        W.A.may_import=AsyncMock(return_value=False)
+        with self.assertRaises(P.ProtectedResource):await W.perform(self.g,MagicMock(),78,"wrong")
+        W.A.may_import.assert_awaited_once_with(self.g,78)
+        self.g.create_category.assert_not_awaited()
+    async def test_authorized_moderator_still_requires_reviewed_digest(self):
+        W.A.may_import=AsyncMock(return_value=True)
+        W.A.preview=AsyncMock(return_value=(self.base,self.plan))
         with self.assertRaises(P.ProtectedResource):await W.perform(self.g,MagicMock(),78,"wrong")
         self.g.create_category.assert_not_awaited()
+    async def test_moderator_must_match_preview(self):
+        self.plan["moderators"]=[{"id":1573891218885054535,"name":"Storybug"}]
+        with self.assertRaises(P.ProtectedResource):W.Writer(self.g,MagicMock(),self.base,self.plan,[])
+        self.g.create_category.assert_not_awaited()
+    async def test_mod_visibility_on_new_content_not_control(self):
+        self.g.default_role=MagicMock()
+        self.g.me=MagicMock()
+        mod=MagicMock()
+        mod.id=1573891218885054535
+        mod.permissions.administrator=False
+        self.plan["moderators"]=[{"id":mod.id,"name":"Storybug"}]
+        w=W.Writer(self.g,MagicMock(),self.base,self.plan,[mod])
+        self.assertIn(mod,w.perms())
+        self.assertNotIn(mod,w.perms(moderators=False))
+        self.g.create_role.assert_not_awaited()
     async def test_no_source_writer(self):
         self.g.id=P.SOURCE
         with self.assertRaises(P.ProtectedResource):W.Writer(self.g,MagicMock(),self.base,self.plan)
