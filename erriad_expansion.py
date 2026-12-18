@@ -11,6 +11,7 @@ import scene_channels as scenes
 import redesign_noctavia as v2
 import rename_noctavia as rename
 import library_forum as library
+from bestiary_catalog import BEASTS
 
 DESTINATION=policy.DESTINATION
 SOURCE=policy.SOURCE
@@ -124,7 +125,7 @@ async def preview(client,destination):
             if perms.view_channel:
                 result[name]={flag:bool(getattr(perms,flag)) for flag in access_flags}
         return result
-    categories=[]
+    region_categories={}
     for index,items in locations.LOCATIONS.items():
         channels=[]
         for key in items:
@@ -134,24 +135,43 @@ async def preview(client,destination):
             c=found[0]
             channels.append({"key":key,"source":c.id,"type":"text","name":c.name,"topic":c.topic,
                              "nsfw":c.nsfw,"access":acl(c)})
-        categories.append({"name":category_name(index),"channels":channels})
-    # Distinct continent: the destination receives an independent natural history
-    # and writer onboarding area. Neither reuses any existing Erriad channel.
+        region_categories[index]=channels
+    # Keep the exact requested headings/order, while retaining the protected
+    # destination baseline and the source guild unchanged.
     def resource(key,kind,topic,policy="reference"):
         return {"key":key,"type":kind,"name":scenes.styled(key,prefix="✦・" if kind=="forum" else "✧・"),
                 "topic":topic,"policy":policy}
-    categories.insert(0,{"name":category_name(1),"channels":[
-        {"key":"royal-library","type":"forum","name":scenes.styled("royal-library",prefix="✦・"),"volumes":list(library.VOLUMES)},
-        resource("bestiary-field-guide","forum","The natural history of Noctavia's continent: regional wildlife, field identification, ecology and reviewed creature records."),
-        resource("field-observations","text","Submit sightings, illustrations and proposed species here for staff review. A sighting is not established canon.","member-post")]})
-    categories.insert(1,{"name":"〘 "+v2.small("NOCTAVIA — CHARACTERS")+" 〙","channels":[
-        resource("character-guide","text","A writer's guide to creating a character in Noctavia. Templates, canon boundaries and approval steps."),
-        resource("character-applications","forum","Submit a character sheet for Noctavian staff review. Posts are visible to members with access.","member-post"),
-        resource("character-dossiers","forum","The registry of staff-approved Noctavian character dossiers."),
-        resource("royal-registry","text","The twelve fixed royal dignities and their current availability."),
-        resource("plotting-and-connections","text","Find writing partners, develop character connections and discuss prospective scenes.","member-post")]})
-    categories.append({"name":"〘 "+v2.small("NOCTAVIA — ADMINISTRATION")+" 〙","channels":[
-        {"key":"expansion-control","type":"text","name":scenes.styled("expansion-control")} ]})
+    def category(title,channels):
+        return {"name":"☾ ɴᴏᴄᴛᴀᴠɪᴀ | "+title,"channels":channels}
+    categories=[
+        category("Royal Library",[
+            {"key":"royal-library","type":"forum","name":scenes.styled("royal-library",prefix="✦・"),"volumes":list(library.VOLUMES)}]),
+        category("Field Guide",[
+            resource("bestiary-field-guide","forum","Wildlife and natural history of Noctavia's own continent: day, night, rare and disputed creatures."),
+            resource("field-observations","text","Submit sightings, illustrations and proposed species here for staff review. A sighting is not established canon.","member-post")]),
+        category("Sacred Crown",region_categories[5]),
+        category("High Sanctum",region_categories[6]),
+        category("Royal Guard",region_categories[7]),
+        category("Ancient Houses",region_categories[8]),
+        category("Inhabitants",[
+            resource("character-guide","text","Create a Noctavian character: templates, canon boundaries and approval steps."),
+            resource("character-applications","forum","Submit a character sheet for staff review. Posts are visible to members with access.","member-post"),
+            resource("character-dossiers","forum","The registry of staff-approved Noctavian characters."),
+            resource("royal-registry","text","The twelve fixed royal dignities and their current availability."),
+            resource("plotting-and-connections","text","Find writing partners and discuss prospective scenes.","member-post")]),
+        category("Guilds & Organizations",[
+            resource("guilds-and-organizations","forum","The seven high fellowships, regional guilds and reviewed associations."),
+            resource("organization-proposals","text","Propose or develop a guild, order, organization or association for staff review.","member-post")]),
+        category("Crownlands",region_categories[3]),
+        category("Outlying Lands",region_categories[4]),
+        category("Behind the Veil",region_categories[9]),
+        category("Chronicles",[
+            resource("chronicles","forum","Reviewed events, historical records and ongoing story arcs of Noctavia."),
+            resource("chronicle-submissions","text","Submit events or lore developments for staff review; submissions are not automatic canon.","member-post")]),
+        category("Administration",[
+            {"key":"expansion-control","type":"text","name":scenes.styled("expansion-control")},
+            resource("staff-desk","text","Noctavian moderation, application review, and expansion maintenance.","staff")])
+    ]
     newroles=[{"name":name,"color":ROLE_COLOR.get(name.removeprefix("Noctavia · "),0xB16B7F)} for name in role_map]
     total_new=len(categories)+sum(len(c["channels"]) for c in categories)
     blockers=[]
@@ -172,10 +192,10 @@ async def preview(client,destination):
     if missing:blockers.append("missing permissions: "+", ".join(missing))
     # The ten full manuscripts are server-side, not user messages or staff appendices.
     volumes=await public_manuscripts(source,client,src_ch)
-    plan={"version":2,"destination":DESTINATION,"source":SOURCE,
+    plan={"version":3,"destination":DESTINATION,"source":SOURCE,
           "baseline_digest":policy.digest(base),"theme":THEME,"categories":categories,"roles":newroles,
           "moderators":[{"id":r.id,"name":r.name,"administrator":r.permissions.administrator} for r in sorted(moderator_roles,key=lambda r:r.id)],
-          "manuscripts":volumes,"new_channel_count":total_new,"blockers":blockers}
+          "manuscripts":volumes,"proposed_beasts":BEASTS,"new_channel_count":total_new,"blockers":blockers}
     return base,plan
 
 async def audit(client):
@@ -194,7 +214,7 @@ async def audit(client):
         for row in plan["categories"]:
             print("ERRIAD PREVIEW CATEGORY",row["name"],"children",len(row["channels"]),flush=True)
         print("ERRIAD PREVIEW COMPLETE","new categories",len(plan["categories"]),"new channels including categories",plan["new_channel_count"],
-              "new roles",len(plan["roles"]),"manuscripts",len(plan["manuscripts"]),
+              "new roles",len(plan["roles"]),"manuscripts",len(plan["manuscripts"]),"proposed beasts",len(plan["proposed_beasts"]),
               "blockers",plan["blockers"],"digest",policy.digest(plan),"writes",0,
               "No writes at startup; owner or explicitly designated moderator confirmation required",flush=True)
     except Exception as exc:

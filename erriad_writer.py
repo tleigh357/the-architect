@@ -13,6 +13,7 @@ import erriad_expansion as A
 import library_forum as lib
 import royal_registry as royal
 import redesign_noctavia as v2
+from bestiary_catalog import entry_text
 
 DEST=P.DESTINATION
 TARGET=discord.Object(id=DEST)
@@ -68,7 +69,7 @@ class Writer:
             raise P.ProtectedResource("preview blocked or stale")
         self.g=g;self.client=client;self.baseline=baseline;self.plan=plan
         self.r=P.Ownership(g.id,frozenset(int(x) for section in ("channels","roles") for x in baseline[section]))
-        self.control=None;self.roles={};self.channels={}
+        self.control=None;self.roles={};self.channels={};self.categories={}
         self.moderators=tuple(moderators)
         if {r.id for r in self.moderators}!={r["id"] for r in plan.get("moderators",[])}:
             raise P.ProtectedResource("moderator access differs from preview")
@@ -126,9 +127,26 @@ class Writer:
         expected=self.perms(access)
         c=await self.g.create_category(name=name,overwrites=expected,position=pos,reason=REASON)
         self.own(c,"category")
+        self.categories[name]=c.id
         self.verify_overwrites(await self.client.fetch_channel(c.id),expected)
         await self.verify();await self.receipt()
         return c
+    async def finalize_category_order(self):
+        await self.verify()
+        ids=[self.categories[row["name"]] for row in self.plan["categories"]]
+        if len(ids)!=len(set(ids)):raise P.ProtectedResource("ambiguous category order")
+        for cid in ids:self.r.authorize(DEST,"edit",rid=cid,kind="category")
+        raw=await self.g._state.http.get_all_guild_channels(DEST)
+        existing=[x for x in raw if x["type"]==4 and int(x["id"]) not in ids]
+        start=max((int(x["position"]) for x in existing),default=-1)+1
+        payload=[{"id":cid,"position":start+i} for i,cid in enumerate(ids)]
+        # ONLY new owned category IDs are ever submitted. Never reorder the
+        # original server categories, nor submit a full channel position list.
+        await self.g._state.http.bulk_channel_update(DEST,payload,reason=REASON)
+        await self.verify()
+        fresh=await self.g._state.http.get_all_guild_channels(DEST)
+        ordered=[int(x["id"]) for x in sorted((x for x in fresh if x["type"]==4),key=lambda x:(int(x["position"]),int(x["id"])))]
+        if ordered[-len(ids):]!=ids:raise P.ProtectedResource("new category order readback differs")
     async def channel(self,category,spec,access=None):
         await self.verify()
         kind="forum" if spec["type"]=="forum" else "channel"
@@ -186,7 +204,9 @@ def resource_access(spec,roles):
            "send_messages_in_threads":True,"create_public_threads":True}
     readonly={"view_channel":True,"read_message_history":True,"send_messages":False,
               "send_messages_in_threads":False,"create_public_threads":False,"create_private_threads":False}
-    if spec.get("policy")=="member-post":
+    if spec.get("policy")=="staff":
+        access={}
+    elif spec.get("policy")=="member-post":
         access={name:dict(staff,create_private_threads=False) for name in roles}
     elif spec.get("policy")=="reference" or spec["type"]=="forum":
         access={name:dict(readonly) for name in roles}
@@ -239,15 +259,6 @@ async def seed_writer_resources(w,volumes):
         "Staff consider proposals before placing confirmed entries in "+link("bestiary-field-guide")+". "
         "Record rumor, direct observation and verified knowledge separately; no unapproved trait becomes shared canon.",ROSE))
     field=w.channels["bestiary-field-guide"]
-    await w.post(field,"Start here · Field guide and index",guide_embed("♛  "+v2.gothic("The Noctavian Bestiary"),
-        "*A natural history of the lands beyond the forests, rivers and mountain keeps.*\n\n"
-        "Noctavia occupies a separate continent from Erriad. Its fauna and ecology are catalogued independently; "
-        "an Erriad creature's presence here must not be assumed. Natural wildlife, domesticated animals and extraordinary creatures belong in this guide. "
-        "Playable peoples are not classified as monsters; see "+volume("VII")+" for species and magic.\n\n"
-        "**Reading the records**\n**Manuscript reference** — creatures already mentioned in Noctavian writings; details may still require confirmation.\n"
-        "**Proposed** — a new creative candidate, not canon and not automatically available in RP.\n"
-        "**Approved** — staff-confirmed facts; only staff can publish or revise established entries.\n\n"
-        "Explore the regional posts or submit new records in "+link("field-observations")+". See "+volume("V")+" for the realm's geography.",CLARET))
     for name,place,body in [
         ("Forest of Ostrahn · Woodland fauna","forest-of-ostrahn",
          "**Manuscript reference**\nThe ancient woodland is associated with wolves, wild deer and forest game. Silvanus's wardens oversee the woods and seasonal hunts. "
@@ -266,14 +277,44 @@ async def seed_writer_resources(w,volumes):
          "any extraordinary sea creatures remain open for approval; no cross-continental wildlife is assumed."),
     ]:
         await w.post(field,name,guide_embed("❦  "+name,body+"\n\n**Habitat:** "+link(place),BLACK_WINE))
-    await w.post(field,"Proposed fauna · Awaiting review",guide_embed("❦  Notes for the Field Naturalist",
-        "**Creative candidates — not canon.** Staff may accept, change or reject these ideas before use.\n\n"
-        "**Ostrahn brushhart** — a small, thick-coated forest deer with branching ears and compact antlers; browse among roots and dense undergrowth.\n"
-        "**Dravennic slatewing** — a broad-winged cliff bird with slate-grey plumage, nesting on rocky ledges.\n"
-        "**Orsanne reedcat** — a modest marsh-dwelling predator with mottled brown fur and long, narrow paws.\n"
-        "**Merault silverback skate** — a flat-bodied coastal fish with a pale, silvery dorsal surface.\n\n"
-        "No extraordinary abilities, rarity, dangerous encounters or player-character consequences are implied. "
-        "Propose full entries in "+link("field-observations")+".",ROSE))
+    groups={"Day":[],"Night":[],"Rare":[]}
+    for row in w.plan["proposed_beasts"]:
+        name,activity,place,*_=row
+        prefix={"Day":"☀","Night":"☾","Rare":"❦"}[activity]
+        color={"Day":ROSE,"Night":BLACK_WINE,"Rare":CLARET}[activity]
+        thread=await w.post(field,f"{prefix} {name} · Proposed",guide_embed(prefix+"  "+name,entry_text(row,link(place)),color))
+        groups[activity].append(f"[{name}](https://discord.com/channels/{DEST}/{thread.id})")
+    entry_index=guide_embed("♛  "+v2.gothic("The Noctavian Bestiary"),
+        "*A natural history of Noctavia's own continent.*\n\n"
+        "Find regional wildlife, domesticated animals, and extraordinary creatures. Erriad's native fauna does not automatically occur here. "
+        "Playable peoples are covered by "+volume("VII")+", not classified as beasts.\n\n"
+        "**Manuscript reference:** wildlife named in existing Noctavian writings; details may require validation.\n"
+        "**Proposed:** a creative candidate awaiting staff review, not automatically available in RP.\n"
+        "**Approved:** staff-confirmed information, distinct from rumor or folklore.\n\n"
+        "Submit observations or new species in "+link("field-observations")+". Geography: "+volume("V")+".",CLARET)
+    for group,label in (("Day","☀ Diurnal & crepuscular"),("Night","☾ Nocturnal & crepuscular"),("Rare","❦ Extraordinary & disputed")):
+        entry_index.add_field(name=label,value=" · ".join(groups[group]),inline=False)
+    await w.post(field,"Start here · Field guide and index",entry_index)
+    await w.post(w.channels["guilds-and-organizations"],"Start here · The Seven High Fellowships",
+        guide_embed("❦  The Guilds of Noctavia",
+        "The Seven High Fellowships anchor commerce and craft in the realm: **Stone & Architecture; Iron & Steel; Vine & Grain; Glass & Alchemy; River & Tide; Thread & Loom; Ink & Seal.** "
+        "Local branches, guild leadership and additional organizations remain subject to review.\n\n"
+        "Consult "+volume("IX")+" and "+volume("VI")+". Propose a guild or organization in "+link("organization-proposals")+".",CLARET))
+    await w.message(w.channels["organization-proposals"],embed=guide_embed("❦  Guilds & Associations",
+        "Propose a name, purpose, base of operations, membership, leadership, affiliations, obligations and plot hooks. "
+        "Do not claim control of other writers' characters or established institutions. Staff publish reviewed entries in "+link("guilds-and-organizations")+".",ROSE))
+    await w.post(w.channels["chronicles"],"Start here · Chronicles of Noctavia",
+        guide_embed("♛  "+v2.gothic("The Kingdom's Chronicles"),
+        "An archive for staff-reviewed events and completed story developments. Each record should distinguish public knowledge, private knowledge, disputed accounts and unresolved outcomes. "
+        "The historical framework is preserved in "+volume("I")+". New roleplay does not become canon merely by appearing in a scene.\n\n"
+        "Send event proposals through "+link("chronicle-submissions")+". Foreign and cross-realm matters require mutual approval.",CLARET))
+    await w.message(w.channels["chronicle-submissions"],embed=guide_embed("❦  Chronicle Submissions",
+        "Provide event title, date or relative chronology, place, participating characters, a scene link or source, what happened, what remains unresolved, and any affected canon. "
+        "Staff review before publishing. Writers retain agency; sensitive or disputed details should be discussed privately with staff.",ROSE))
+    await w.message(w.channels["staff-desk"],embed=guide_embed("♛  Administration",
+        "Review character applications, creature proposals, organizations and proposed chronicle entries. "
+        "Use the registered expansion editing commands for bot-owned lore and royal slots. Do not alter original Erriad or source Noctavia resources through this workflow. "
+        "The expansion-control channel is reserved for protected import receipts.",BLACK_WINE))
 
 async def perform(g,client,actor_id,expected):
     if g.id!=DEST or not await A.may_import(g,actor_id):
@@ -293,6 +334,8 @@ async def perform(g,client,actor_id,expected):
     await w.receipt()
     print("ERRIAD IMPORT STARTED authorized actor",actor_id,"approved digest",expected,flush=True)
     for spec in plan["roles"]:await w.role(spec)
+    for spec in admin["channels"]:
+        if spec["key"]!="expansion-control":await w.channel(c,spec,resource_access(spec,w.roles))
     for cat_spec in plan["categories"][:-1]:
         access={}
         for spec in cat_spec["channels"]:
@@ -333,9 +376,8 @@ async def perform(g,client,actor_id,expected):
     idx.set_footer(text="In Tenebris, Aeternitas")
     idx.add_field(name="The ten volumes",value="\n".join(f"**{k}** · [{lib.VOLUMES[k][0]}](https://discord.com/channels/{DEST}/{t.id})" for k,t in volume_threads.items()),inline=False)
     for row in plan["categories"][1:-1]:
-        title=row["name"].removeprefix("〘 ").removesuffix(" 〙").split(" — ",1)[-1]
+        title=row["name"].split(" | ",1)[-1]
         idx.add_field(name=title,value=" · ".join(f"<#{w.channels[x['key']].id}>" for x in row["channels"]),inline=False)
-    idx.add_field(name="Natural History",value=f"<#{w.channels['bestiary-field-guide'].id}> · <#{w.channels['field-observations'].id}>",inline=False)
     await w.post(forum,"Start here · Library index",idx)
     vol_map={3:"V",4:"V",5:"III",6:"II",7:"X",8:"III",9:"VIII"}
     for i,places in A.locations.LOCATIONS.items():
@@ -349,6 +391,8 @@ async def perform(g,client,actor_id,expected):
             await w.message(ch,embed=e)
     await w.verify()
     w.r.complete=True
+    # Complete only in memory until the final ordering and protected readback.
+    await w.finalize_category_order()
     await w.receipt()
     await w.verify()
     print("ERRIAD IMPORT COMPLETE",len(w.r.owned),"owned resources; protected baseline verified; no deletion",flush=True)
@@ -392,7 +436,7 @@ async def register(client):
             _,plan=await A.preview(client,i.guild)
             details="\n".join(f"• {c['name']} — {len(c['channels'])} channels" for c in plan["categories"])
             await i.followup.send("**Read-only preview; no change made.**\n"+details+
-                f"\nNew non-privileged roles: {len(plan['roles'])}. Manuscripts: {len(plan['manuscripts'])}.\n"
+                f"\nNew non-privileged roles: {len(plan['roles'])}. Manuscripts: {len(plan['manuscripts'])}. Proposed bestiary records: {len(plan['proposed_beasts'])}.\n"
                 +"Delegated moderators: "+", ".join(r["name"] for r in plan["moderators"])+"\nBlockers: "+("; ".join(plan["blockers"]) or "none")+
                 "\nApproval digest: `"+P.digest(plan)+"`\nRun /noctavia-import with this exact digest only if you approve the attached plan.",
                 file=discord.File(io.BytesIO(P.canonical(plan)),filename="Noctavia-Expansion-Preview.json"),ephemeral=True)

@@ -47,6 +47,32 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         result=W.resource_access({"type":"text","access":access},roles)
         self.assertEqual(result["Noctavia · Access"],access["Noctavia · Access"])
         self.assertTrue(result["Noctavia · Staff"]["send_messages"])
+    def test_staff_desk_denies_member_access(self):
+        roles={"Noctavia · Access":object(),"Noctavia · Staff":object()}
+        access=W.resource_access({"type":"text","policy":"staff"},roles)
+        self.assertEqual(set(access),{"Noctavia · Staff"})
+    async def test_category_order_only_sends_owned_ids(self):
+        self.w.plan["categories"]=[{"name":"Royal Library"},{"name":"Administration"}]
+        self.w.categories={"Royal Library":101,"Administration":100}
+        self.w.r.record_created(P.DESTINATION,100,"category")
+        self.w.r.record_created(P.DESTINATION,101,"category")
+        self.w.r.complete=True
+        old={"id":"10","type":4,"position":0}
+        library={"id":"101","type":4,"position":1}
+        admin={"id":"100","type":4,"position":2}
+        http=types.SimpleNamespace(get_all_guild_channels=AsyncMock(side_effect=[[old,dict(admin,position=1),dict(library,position=2)],[old,library,admin]]),
+                                    bulk_channel_update=AsyncMock())
+        self.g._state=types.SimpleNamespace(http=http)
+        await self.w.finalize_category_order()
+        http.bulk_channel_update.assert_awaited_once_with(P.DESTINATION,[{"id":101,"position":1},{"id":100,"position":2}],reason=W.REASON)
+    async def test_category_order_refuses_protected_ids(self):
+        self.w.plan["categories"]=[{"name":"Royal Library"}]
+        self.w.categories={"Royal Library":10}
+        self.w.r.complete=True
+        http=types.SimpleNamespace(get_all_guild_channels=AsyncMock(),bulk_channel_update=AsyncMock())
+        self.g._state=types.SimpleNamespace(http=http)
+        with self.assertRaises(P.ProtectedResource):await self.w.finalize_category_order()
+        http.bulk_channel_update.assert_not_awaited()
     async def test_create_in_existing_category_refused(self):
         old=types.SimpleNamespace(id=10)
         with self.assertRaises(P.ProtectedResource):
