@@ -51,13 +51,13 @@ def pack(registry,baseline,control,role_ids,channel_ids,plan_hash):
           "role_ids":role_ids,"channel_ids":channel_ids,"plan":plan_hash}
     return P.canonical({"data":data,"mac":hmac.new(secret(),P.canonical(data),hashlib.sha256).hexdigest()})
 
-def unpack(raw):
+def unpack(raw,*,require_complete=True):
     doc=json.loads(raw)
     data=doc["data"]
     if not hmac.compare_digest(doc["mac"],hmac.new(secret(),P.canonical(data),hashlib.sha256).hexdigest()):
         raise P.ProtectedResource("registry authentication failed")
     r=P.Ownership.from_signed(data["registry"],secret())
-    if not r.complete:raise P.ProtectedResource("partial import; manual review required")
+    if require_complete and not r.complete:raise P.ProtectedResource("partial import; manual review required")
     return r,data
 
 class Writer:
@@ -423,8 +423,69 @@ async def allowed_editor(i,registry,data):
     member=await i.guild.fetch_member(i.user.id)
     if role_id not in {r.id for r in member.roles}:raise P.ProtectedResource("Noctavia staff only")
 
+async def audit_interrupted_import(client):
+    """Read only: identify drift and recover pending receipt counts, never resume."""
+    target="1576777306284757052"
+    g=client.get_guild(DEST)
+    if g is None or g.id!=DEST:return
+    try:
+        raw=await g._state.http.get_all_guild_channels(DEST)
+        candidates=[c for c in raw if c.get("type")==0 and c.get("name")==CONTROL_NAME]
+        if len(candidates)!=1:
+            print("ERRIAD DIAGNOSTIC no unique control; zero server writes",flush=True)
+            return
+        ch=await client.fetch_channel(int(candidates[0]["id"]))
+        if ch.guild.id!=DEST:raise P.ProtectedResource("wrong control guild")
+        receipt=None
+        async for m in ch.history(limit=100):
+            if m.author.id!=client.user.id or m.content not in (CONTROL_MARK+"pending",CONTROL_MARK+"complete"):continue
+            if len(m.attachments)!=1 or m.attachments[0].filename!=FILENAME:raise P.ProtectedResource("receipt missing")
+            r,data=unpack(await m.attachments[0].read(),require_complete=False)
+            if data["control"]!=ch.id or r.owned.get(ch.id)!={"kind":"channel","parent":ch.category_id}:
+                raise P.ProtectedResource("control ID/parent mismatch")
+            baseline=data["baseline"]
+            protected=frozenset(int(x) for section in ("channels","roles") for x in baseline[section])
+            if protected!=r.protected:raise P.ProtectedResource("protected baseline mismatch")
+            receipt=(r,data,m)
+            break
+        if receipt is None:raise P.ProtectedResource("no signed receipt")
+        r,data,m=receipt
+        current=await raw_snapshot(g)
+        old=data["baseline"]["roles"].get(target)
+        new=current["roles"].get(target)
+        if old is None:raise P.ProtectedResource("role not in initial baseline")
+        diff={k:{"before":old.get(k),"after":(new or {}).get(k)} for k in old if (new or {}).get(k)!=old[k]}
+        if new is not None and "permissions" in diff:
+            try:
+                oldp={name for name,value in discord.Permissions(old["permissions"]) if value}
+                newp={name for name,value in discord.Permissions(new["permissions"]) if value}
+                diff["permission_flags"]={"removed":sorted(oldp-newp),"added":sorted(newp-oldp)}
+            except Exception:pass
+        print("ERRIAD DIAGNOSTIC ROLE",json.dumps({"role_id":target,"original_name":old["name"],"current_name":(new or {}).get("name"),
+            "missing":new is None,"changes":diff},ensure_ascii=False),"zero server writes",flush=True)
+        from collections import Counter
+        changes={section:[rid for rid,value in data["baseline"][section].items() if current[section].get(rid)!=value] for section in ("channels","roles")}
+        unknown={section:[rid for rid in current[section] if int(rid) not in r.protected and int(rid) not in r.owned] for section in ("channels","roles")}
+        known={k:v for k,v in Counter(rec["kind"] for rec in r.owned.values()).items()}
+        print("ERRIAD DIAGNOSTIC RECEIPT",json.dumps({"complete":r.complete,"registered":known,"last_receipt":m.created_at.isoformat(),
+             "changed_protected":changes,"unregistered_new":unknown},ensure_ascii=False),"zero server writes",flush=True)
+        # Discord's audit log can establish the actual actor if still retained.
+        if g.me.guild_permissions.view_audit_log:
+            from datetime import datetime,timedelta,timezone
+            after=datetime.now(timezone.utc)-timedelta(hours=4)
+            hits=[]
+            for action in (discord.AuditLogAction.role_update,discord.AuditLogAction.role_delete):
+                async for entry in g.audit_logs(limit=100,after=after,action=action):
+                    if str(getattr(entry.target,"id",""))!=target:continue
+                    hits.append({"action":str(entry.action),"actor":str(entry.user) if entry.user else None,
+                                 "when":entry.created_at.isoformat(),"reason":entry.reason})
+            print("ERRIAD DIAGNOSTIC AUDIT",json.dumps(hits,ensure_ascii=False),"zero server writes",flush=True)
+    except Exception as exc:
+        print("ERRIAD DIAGNOSTIC FAILED",type(exc).__name__,str(exc),"zero server writes",flush=True)
+
 async def register(client):
     if client.get_guild(DEST) is None:return
+    await audit_interrupted_import(client)
     @app_commands.command(name="noctavia-preview",description="Erriad staff-only read-only Noctavian expansion preview")
     @app_commands.default_permissions(manage_messages=True)
     async def preview_command(i:discord.Interaction):
@@ -614,4 +675,5 @@ async def register(client):
     for command in (preview_command,import_command,edit_location,edit_lore,royal_slot,edit_category,edit_role):client.tree.add_command(command,guild=TARGET)
     await client.tree.sync(guild=TARGET)
     print("ERRIAD OWNER AND DESIGNATED MODERATOR COMMANDS READY; no automatic import",flush=True)
+
 
