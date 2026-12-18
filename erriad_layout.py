@@ -671,6 +671,155 @@ async def condense_execute(g,client,W,actor,approval):
     print("NOCTAVIA CONDENSE COMPLETE",len(actual),"categories",len(moving),"channels moved",len(retiring),"empty categories retired; no content deleted",flush=True)
     return len(moving),len(retiring)
 
+
+SPECIES_KEY="races-and-species"
+SPECIES_TOPIC="The peoples of Noctavia: documented species, character creation and canon boundaries. Species mechanics and new lineages require staff review."
+SPECIES_REASON="Staff-approved Noctavia species reference and Character Register link"
+SPECIES_POSTS=(
+    ("Start here · Species & character approval","Before you create a character",
+     "Noctavia is home to peoples of many lineages. These entries document their place in the realm, rather than establish new universal biology or automatic permission to play any species.\n\n"
+     "**Magic and limitations**\nMagic is innate and finite. Training refines a gift already present from birth; it cannot grant magic to the ungifted. Healing cannot resurrect the dead. Necromancy is regulated by the High Sanctum. True resurrection is an extraordinary divine matter, not a character ability.\n\n"
+     "**Approval**\nCheck with staff for new species, mixed lineage mechanics, unusual powers, and any detail that would change shared canon. Character approval applies even to documented peoples."),
+    ("Vampires","The Ancient Blood",
+     "Vampiric lineages are prominent among the Ancient Houses and the royal aristocracy. Their long lives shape inheritance, diplomacy, household traditions and nocturnal court life. Their power is checked by the Crown, the High Sanctum and the law; noble privilege is neither universal nor unlimited.\n\n"
+     "**Character considerations**\nConsider your house, estate, occupation, ties to mortals, and responsibilities to the realm. Claim a royal dignity only through the Sacred Twelve registry.\n\n"
+     "**Unresolved shared canon**\nExact lifespan, feeding, sunlight vulnerability, transformation, reproduction, lineage transmission and species-specific abilities remain open to administrative agreement. No such traits are automatically granted."),
+    ("Humans","The Mortal Estate",
+     "Human citizens sustain Noctavian agriculture, trade, craftsmanship, scholarship, medicine and military service. Humans may also belong to the peerage or clergy; mortal birth does not confine a character to common labor.\n\n"
+     "**Character considerations**\nChoose an occupation, household, guild, parish or independent livelihood. Magic is not presumed: any gift must be innate, finite and reviewed."),
+    ("Elves","Elven Lineages",
+     "Elves are documented among the diverse citizens of Noctavia's chartered boroughs. They may participate in civic, commercial and scholarly life according to their individual background and lawful station.\n\n"
+     "**Canon boundary**\nSpecific origins, lifespan, racial magic, physiology and cultural subdivisions have not been established in Noctavian canon. Submit proposed traits for review; do not assume another world's elven rules apply."),
+    ("Dwarves","Dwarven Lineages",
+     "Dwarves are documented among Noctavia's urban peoples, where citizenship and guild standing are secured by civic oaths. A dwarven character need not be defined by a particular trade or profession.\n\n"
+     "**Canon boundary**\nAncestral homelands, lifespan, physiology, magical traits and clan traditions remain open to approved development. Do not assume another realm's species rules."),
+    ("Mixed Lineages","Kin of More Than One Lineage",
+     "Mixed-lineage citizens and nobles are recognized in Noctavian society. Family connections, household obligations and social standing are individual matters, not predetermined by ancestry.\n\n"
+     "**Canon boundary**\nHybrid inheritance, fertility, lifespan, manifestation of magic and combinations of powers are not automatic. Submit the proposed parentage and mechanics for staff review, especially where vampiric biology or Erriad continuity is involved."),
+)
+
+async def create_species_guide(g,client,W,actor):
+    if g.id!=P.DESTINATION or not await W.A.may_import(g,actor):
+        raise P.ProtectedResource("authorized Equinox staff only")
+    raw=await g._state.http.get_all_guild_channels(g.id)
+    baseline=W.A.snapshot_channels(raw,await g.fetch_roles())
+    registry,data=await signed_noctavia(g,client,W,raw)
+    if not registry.complete:raise P.ProtectedResource("Noctavia import is incomplete")
+    live={int(c["id"]):c for c in raw}
+    ids=data["channel_ids"]
+    def owned_channel(key,kind,cls_type):
+        cid=ids.get(key)
+        c=live.get(cid)
+        if not c or c["type"]!=cls_type or registry.owned.get(cid)!={"kind":kind,"parent":int(c.get("parent_id") or 0)}:
+            raise P.ProtectedResource("signed Noctavia resource unavailable: "+key)
+        return cid,c
+    bestiary_id,bestiary=owned_channel("bestiary-field-guide","forum",15)
+    field_id=int(bestiary["parent_id"])
+    field=live.get(field_id)
+    if not field or field["type"]!=4 or category_key(field["name"])!="Field Guide" or registry.owned.get(field_id)!={"kind":"category","parent":None}:
+        raise P.ProtectedResource("Noctavia Field Guide not verified")
+    guide_id,_=owned_channel("character-guide","channel",0)
+    library_id,_=owned_channel("royal-library","forum",15)
+    application_id,_=owned_channel("character-applications","forum",15)
+    guide=await client.fetch_channel(guide_id)
+    category=await client.fetch_channel(field_id)
+    if not isinstance(guide,discord.TextChannel) or guide.guild.id!=g.id or guide.category_id!=registry.owned[guide_id]["parent"]:
+        raise P.ProtectedResource("Character Guide identity differs")
+    if not isinstance(category,discord.CategoryChannel) or category.guild.id!=g.id:
+        raise P.ProtectedResource("Field Guide category identity differs")
+    # Locate only the original registered, bot-authored Character Register.
+    # Never edit other authors' writing or other guilds' messages.
+    matches=[]
+    for mid,record in registry.owned.items():
+        if record!={"kind":"message","parent":guide_id}:continue
+        try:m=await guide.fetch_message(mid)
+        except discord.NotFound:continue
+        if m.author.id!=client.user.id or m.channel.id!=guide_id:continue
+        for index,e in enumerate(m.embeds):
+            if e.description and "**Create your character**" in e.description and "**Application**" in e.description:
+                matches.append((m,index))
+    if len(matches)!=1:
+        raise P.ProtectedResource("original Character Register message missing or ambiguous; staff review required")
+    m,index=matches[0]
+    registry.authorize(g.id,"edit",rid=m.id,kind="message",parent=guide_id)
+    name="✦・"+W.v2.small(SPECIES_KEY)
+    existing_id=ids.get(SPECIES_KEY)
+    collisions=[c for c in raw if int(c.get("parent_id") or 0)==field_id and normalized(c["name"])==normalized(name)]
+    if existing_id:
+        fid,_=owned_channel(SPECIES_KEY,"forum",15)
+        if len(collisions)!=1 or int(collisions[0]["id"])!=fid:
+            raise P.ProtectedResource("existing species forum identity differs")
+        forum=await client.fetch_channel(fid)
+        if not isinstance(forum,discord.ForumChannel) or forum.guild.id!=g.id or forum.category_id!=field_id:
+            raise P.ProtectedResource("existing species forum parent differs")
+    else:
+        if collisions:raise P.ProtectedResource("unregistered species forum already exists; inspect before retrying")
+        registry.authorize(g.id,"create",kind="forum",parent=field_id)
+        overwrites=await resolve_overwrites(g,bestiary["permission_overwrites"])
+        # Reuse the reference forum's ACL without granting or changing any roles.
+        P.verify_protected(baseline,W.A.snapshot_channels(await g._state.http.get_all_guild_channels(g.id),await g.fetch_roles()))
+        forum=await g.create_forum(name=name,category=category,topic=SPECIES_TOPIC,
+            overwrites=overwrites,nsfw=bool(bestiary.get("nsfw",False)),
+            default_layout=discord.ForumLayoutType.list_view,reason=SPECIES_REASON)
+        if forum.guild.id!=g.id or forum.category_id!=field_id:
+            raise P.ProtectedResource("new forum parent differs")
+        registry.record_created(g.id,forum.id,"forum",field_id)
+        ids[SPECIES_KEY]=forum.id
+        fresh=await g._state.http.get_all_guild_channels(g.id)
+        row=next((c for c in fresh if int(c["id"])==forum.id),None)
+        if not row or row["type"]!=15 or row["name"]!=name or int(row.get("parent_id") or 0)!=field_id or acl_fingerprint(row["permission_overwrites"])!=acl_fingerprint(bestiary["permission_overwrites"]):
+            raise P.ProtectedResource("new reference forum verification differs; review before continuing")
+        await condense_receipt(g,client,W,registry,data)
+        P.verify_protected(baseline,W.A.snapshot_channels(fresh,await g.fetch_roles()))
+        print("NOCTAVIA SPECIES FORUM CREATED",forum.id,flush=True)
+    bot_member=await g.fetch_member(client.user.id)
+    perm=forum.permissions_for(bot_member)
+    if not (perm.view_channel and perm.read_message_history and perm.send_messages) or getattr(forum.flags,"require_tag",False):
+        raise P.ProtectedResource("species forum permissions or required tags prevent publication")
+    existing=(await thread_inventory(g,[forum]))[forum.id]
+    created=0
+    for title,heading,description in SPECIES_POSTS:
+        key=post_title_key(title)
+        if key in existing or any(post_title_key(t.name)==key for t in forum.threads):continue
+        registry.authorize(g.id,"create",kind="thread",parent=forum.id)
+        e=W.guide_embed("❦  "+heading,description+
+            f"\n\n**Further reading**\n<#{library_id}> · <#{guide_id}> · <#{application_id}>")
+        result=await forum.create_thread(name=title,embed=e,allowed_mentions=discord.AllowedMentions.none(),reason=SPECIES_REASON,auto_archive_duration=10080)
+        thread=result.thread
+        if thread.guild.id!=g.id or thread.parent_id!=forum.id or result.message.author.id!=client.user.id:
+            raise P.ProtectedResource("new species post identity differs")
+        registry.record_created(g.id,thread.id,"thread",forum.id)
+        await condense_receipt(g,client,W,registry,data)
+        existing.add(key);created+=1
+        print("NOCTAVIA SPECIES POST CREATED",thread.id,title,flush=True)
+    verified=(await thread_inventory(g,[forum]))[forum.id]
+    if any(post_title_key(title) not in verified for title,_,_ in SPECIES_POSTS):
+        raise P.ProtectedResource("species forum post verification incomplete")
+    # Refresh the original guide to preserve any staff edits made during publication.
+    m=await guide.fetch_message(m.id)
+    if m.author.id!=client.user.id or m.channel.id!=guide_id or registry.owned.get(m.id)!={"kind":"message","parent":guide_id}:
+        raise P.ProtectedResource("Character Register identity differs")
+    indexes=[j for j,e in enumerate(m.embeds) if e.description and "**Create your character**" in e.description and "**Application**" in e.description]
+    if len(indexes)!=1:raise P.ProtectedResource("Character Register text changed; review before linking")
+    index=indexes[0]
+    link=f"<#{forum.id}>"
+    P.verify_protected(baseline,W.A.snapshot_channels(await g._state.http.get_all_guild_channels(g.id),await g.fetch_roles()))
+    if not any(link in (e.description or "") for e in m.embeds):
+        registry.authorize(g.id,"edit",rid=m.id,kind="message",parent=guide_id)
+        embeds=[e.copy() for e in m.embeds]
+        old=embeds[index].description
+        embeds[index].description=old.replace("**Application**",f"**Playable Species**\nBrowse {link} before choosing your character's lineage.\n\n**Application**",1)
+        if len(embeds[index].description)>4096 or sum(len(e) for e in embeds)>6000:
+            raise P.ProtectedResource("Character Register embed is at Discord's text limit")
+        await m.edit(embeds=embeds,allowed_mentions=discord.AllowedMentions.none())
+    check=await guide.fetch_message(m.id)
+    if not any(link in (e.description or "") for e in check.embeds):
+        raise P.ProtectedResource("Character Register species link not verified")
+    P.verify_protected(baseline,W.A.snapshot_channels(await g._state.http.get_all_guild_channels(g.id),await g.fetch_roles()))
+    print("NOCTAVIA SPECIES GUIDE COMPLETE",forum.id,"posts",len(SPECIES_POSTS),"created",created,"character guide",guide_id,"message",m.id,flush=True)
+    return forum.id,guide_id,created,len(SPECIES_POSTS)
+
+
 async def register(client,W):
     target=discord.Object(id=P.DESTINATION)
     @app_commands.command(name="erriad-layout-preview",description="Preview Lana's new additive Erriad categories without changing existing channels")
@@ -777,6 +926,20 @@ async def register(client,W):
             except Exception as e:
                 print("NOCTAVIA CONDENSE STOPPED",type(e).__name__,str(e),flush=True)
                 await i.followup.send("Consolidation stopped: "+str(e)+". No channel, role, thread, or message deletion performed. Review before retrying.",ephemeral=True)
+    @app_commands.command(name="noctavia-species-guide",description="Create Noctavia's species guide and link it inside the existing Character Register")
+    @app_commands.default_permissions(manage_messages=True)
+    async def species_command(i:discord.Interaction):
+        if i.guild_id!=P.DESTINATION or i.guild is None:return await i.response.send_message("Wrong server.",ephemeral=True)
+        await i.response.defer(ephemeral=True,thinking=True)
+        if W.LOCK.locked():return await i.followup.send("Another operation is running; do not retry yet.",ephemeral=True)
+        async with W.LOCK:
+            try:
+                fid,gid,created,total=await create_species_guide(i.guild,client,W,i.user.id)
+                await i.followup.send(f"Species guide verified: <#{fid}> — {total} reference posts ({created} newly created). Linked inside <#{gid}>. Existing server channels and all other messages preserved; unresolved species mechanics remain subject to staff approval.",ephemeral=True)
+            except Exception as e:
+                print("NOCTAVIA SPECIES GUIDE STOPPED",type(e).__name__,str(e),flush=True)
+                await i.followup.send("Species guide stopped: "+str(e)+". No deletions performed. Review any new forum before retrying.",ephemeral=True)
+    client.tree.add_command(species_command,guild=target)
     client.tree.add_command(condense_preview_command,guild=target)
     client.tree.add_command(condense_command,guild=target)
     client.tree.add_command(shared_command,guild=target)
