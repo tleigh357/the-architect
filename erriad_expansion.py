@@ -14,6 +14,19 @@ import library_forum as library
 
 DESTINATION=policy.DESTINATION
 SOURCE=policy.SOURCE
+# Role colors are varied within the same crimson/wine family, light enough
+# to read on Discord's dark theme. Black is reserved for the embed accents.
+ROLE_COLOR={
+"Access":0xB97785,"Noctavian Citizen":0xB46876,"Foreign Visitor":0xAD8B93,
+"Royal Family":0xD25C72,"Royal Council":0xB85067,"Nobility":0xAD536D,
+"Clergy":0xC39CA5,"Inquisitor":0xA65C79,"Royal Guard":0xA4535E,
+"Veil Initiate":0x915268,"Diplomat":0xC98A94,"Lorekeeper":0xBE8796,
+"Staff":0xDD6B77,"House D'Auvren":0xB06B82,"House Vardonne":0xC891A2,
+"House Draust":0xBB5863,"House Bellecour":0xCF7D8D,
+"House Mornavec":0xA88E9D,"House Ordelain":0xD0A3AD}
+THEME={"name":"Blackened Burgundy","claret":0x722638,"crimson":0xA3354C,
+       "black_wine":0x2B1421,"charcoal":0x211C23,"antique_rose":0x9D596B}
+
 
 def category_name(index):
     name=v2.CATS[index][0].split(" ── ",1)[1]
@@ -31,7 +44,7 @@ def snapshot_channels(channels,roles):
         if "permission_overwrites" in stable:
             stable["permission_overwrites"]=sorted(stable["permission_overwrites"],key=lambda x:(str(x["id"]),str(x["type"])))
         cdata[cid]=stable
-        key="channels:"+str(raw.get("parent_id"))+":"+str(raw["type"])
+        key="channels:"+str(raw.get("parent_id"))+":"+str(4 if raw["type"]==4 else 2 if raw["type"] in (2,13) else 0)
         groups.setdefault(key,[]).append(raw)
     for k,items in groups.items():orders[k]=[int(c["id"]) for c in sorted(items,key=lambda c:(c.get("position",0),int(c["id"])))]
     for r in roles:
@@ -84,6 +97,20 @@ async def preview(client,destination):
     src_roles=await source.fetch_roles()
     base=snapshot_channels(dest_ch,dest_roles)
     cat_ids={c.id:c.name for c in src_ch if isinstance(c,discord.CategoryChannel)}
+    wanted={rename.NAMES.get(n,n) for n in v2.DATA["roles"]}|{"Rules Accepted"}
+    role_map={}
+    for name in sorted(wanted):
+        found=[r for r in src_roles if r.name==name]
+        if len(found)!=1:raise RuntimeError("missing/ambiguous source role: "+name)
+        role_map["Noctavia · "+("Access" if name=="Rules Accepted" else name)]=found[0]
+    access_flags=("view_channel","read_message_history","send_messages","send_messages_in_threads","create_public_threads","create_private_threads")
+    def acl(c):
+        result={}
+        for name,role in role_map.items():
+            perms=c.permissions_for(role)
+            if perms.view_channel:
+                result[name]={flag:bool(getattr(perms,flag)) for flag in access_flags}
+        return result
     categories=[]
     for index,items in locations.LOCATIONS.items():
         channels=[]
@@ -93,7 +120,7 @@ async def preview(client,destination):
             if len(found)!=1:raise RuntimeError("missing/ambiguous source location: "+key)
             c=found[0]
             channels.append({"key":key,"source":c.id,"type":"text","name":c.name,"topic":c.topic,
-                             "nsfw":c.nsfw})
+                             "nsfw":c.nsfw,"access":acl(c)})
         categories.append({"name":category_name(index),"channels":channels})
     categories.insert(0,{"name":category_name(1),"channels":[{"key":"royal-library","type":"forum","name":scenes.styled("royal-library",prefix="✦・"),"volumes":list(library.VOLUMES)}]})
     # Keep general community, rules, character applications, and shared channels
@@ -101,18 +128,13 @@ async def preview(client,destination):
     categories.append({"name":"〘 "+v2.small("NOCTAVIA — ADMINISTRATION")+" 〙","channels":[
         {"key":"royal-registry","type":"text","name":scenes.styled("royal-registry")},
         {"key":"expansion-control","type":"text","name":scenes.styled("expansion-control")} ]})
-    wanted={rename.NAMES.get(n,n) for n in v2.DATA["roles"]}|{"Rules Accepted"}
-    newroles=[]
-    for name in sorted(wanted):
-        if len([r for r in src_roles if r.name==name])!=1:
-            raise RuntimeError("missing/ambiguous source role: "+name)
-        newroles.append("Noctavia · "+("Access" if name=="Rules Accepted" else name))
+    newroles=[{"name":name,"color":ROLE_COLOR.get(name.removeprefix("Noctavia · "),0xB16B7F)} for name in role_map]
     total_new=len(categories)+sum(len(c["channels"]) for c in categories)
     blockers=[]
     existing_names={str(c.get("name","")).casefold() for c in dest_ch}
     existing_roles={r.name.casefold() for r in dest_roles}
     if any(c["name"].casefold() in existing_names for c in categories):blockers.append("matching expansion category already exists; never adopt by name")
-    if any(r.casefold() in existing_roles for r in newroles):blockers.append("matching expansion role already exists; never adopt by name")
+    if any(r["name"].casefold() in existing_roles for r in newroles):blockers.append("matching expansion role already exists; never adopt by name")
     if len(dest_ch)+total_new>500:blockers.append("server channel limit")
     if len(dest_roles)+len(newroles)>250:blockers.append("server role limit")
     if "COMMUNITY" not in destination.features:blockers.append("forum requires Community; do not change server setting automatically")
@@ -124,7 +146,7 @@ async def preview(client,destination):
     # The ten full manuscripts are server-side, not user messages or staff appendices.
     volumes=await public_manuscripts(source,client,src_ch)
     plan={"version":1,"destination":DESTINATION,"source":SOURCE,
-          "baseline_digest":policy.digest(base),"categories":categories,"roles":newroles,
+          "baseline_digest":policy.digest(base),"theme":THEME,"categories":categories,"roles":newroles,
           "manuscripts":volumes,"new_channel_count":total_new,"blockers":blockers}
     return base,plan
 
@@ -145,6 +167,6 @@ async def audit(client):
         print("ERRIAD PREVIEW COMPLETE","new categories",len(plan["categories"]),"new channels including categories",plan["new_channel_count"],
               "new roles",len(plan["roles"]),"manuscripts",len(plan["manuscripts"]),
               "blockers",plan["blockers"],"digest",policy.digest(plan),"writes",0,
-              "IMPORT DISABLED pending owner-reviewed plan and guarded adapter",flush=True)
+              "No writes at startup; separate owner approval required",flush=True)
     except Exception as exc:
         print("ERRIAD AUDIT BLOCKED",type(exc).__name__,str(exc),"zero writes",flush=True)

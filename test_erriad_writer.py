@@ -1,0 +1,77 @@
+"""No Discord connection: exercise the live adapter's fail-closed call paths."""
+import asyncio
+import importlib
+import os
+import sys
+import types
+import unittest
+from unittest.mock import AsyncMock,MagicMock,patch
+import expansion_policy as P
+
+# External APIs are deliberately simulated. A mock that sees a write on the
+# wrong path fails the test. Do not install or authenticate a Discord client.
+stub=MagicMock(name="discord")
+stub.Permissions.none.return_value=types.SimpleNamespace(value=0)
+modules={"discord":stub,"discord.app_commands":stub.app_commands,
+    "erriad_expansion":MagicMock(),"library_forum":MagicMock(),
+    "royal_registry":MagicMock(),"redesign_noctavia":MagicMock()}
+with patch.dict(sys.modules,modules):
+    W=importlib.import_module("erriad_writer")
+
+class AdapterTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.g=types.SimpleNamespace(id=P.DESTINATION,owner_id=77)
+        for name in ("create_category","create_text_channel","create_forum","create_role","fetch_roles"):
+            setattr(self.g,name,AsyncMock())
+        self.g.fetch_roles.return_value=[]
+        self.base={"channels":{"10":{"name":"Protected Erriad"}},"roles":{"11":{"name":"Existing role"}},"order":{"channels":[10],"roles":[11]}}
+        self.plan={"destination":P.DESTINATION,"source":P.SOURCE,"blockers":[],"baseline_digest":P.digest(self.base)}
+        self.w=W.Writer(self.g,MagicMock(),self.base,self.plan)
+        self.w.verify=AsyncMock()
+        self.w.receipt=AsyncMock()
+    async def test_create_in_existing_category_refused(self):
+        old=types.SimpleNamespace(id=10)
+        with self.assertRaises(P.ProtectedResource):
+            await self.w.channel(old,{"key":"x","name":"new","type":"text"})
+        self.g.create_text_channel.assert_not_awaited()
+    async def test_send_to_unowned_channel_refused(self):
+        target=types.SimpleNamespace(id=10,send=AsyncMock())
+        with self.assertRaises(P.ProtectedResource):await self.w.message(target,content="test")
+        target.send.assert_not_awaited()
+    async def test_forum_post_in_unowned_forum_refused(self):
+        target=types.SimpleNamespace(id=10,create_thread=AsyncMock())
+        with self.assertRaises(P.ProtectedResource):await self.w.post(target,"test",None)
+        target.create_thread.assert_not_awaited()
+    async def test_role_is_new_and_nonprivileged(self):
+        role=types.SimpleNamespace(id=100,guild=self.g,permissions=types.SimpleNamespace(value=0))
+        self.g.create_role.return_value=role
+        self.assertEqual(await self.w.role({"name":"Noctavia · Access","color":0}),role)
+        self.assertEqual(self.w.r.owned[100]["kind"],"role")
+        self.assertEqual(self.g.create_role.call_args.kwargs["permissions"].value,0)
+    async def test_role_name_collision_refused(self):
+        self.g.fetch_roles.return_value=[types.SimpleNamespace(name="Noctavia · Access")]
+        with self.assertRaises(P.ProtectedResource):await self.w.role({"name":"Noctavia · Access","color":0})
+        self.g.create_role.assert_not_awaited()
+    async def test_protected_id_in_creation_receipt_refused(self):
+        with self.assertRaises(P.ProtectedResource):self.w.own(types.SimpleNamespace(id=10,guild=self.g),"category")
+    async def test_import_requires_owner(self):
+        with self.assertRaises(P.ProtectedResource):await W.perform(self.g,MagicMock(),78,"wrong")
+        self.g.create_category.assert_not_awaited()
+    async def test_no_source_writer(self):
+        self.g.id=P.SOURCE
+        with self.assertRaises(P.ProtectedResource):W.Writer(self.g,MagicMock(),self.base,self.plan)
+    async def test_registry_partial_or_tamper_fails_closed(self):
+        self.w.r.record_created(P.DESTINATION,100,"category")
+        self.w.r.record_created(P.DESTINATION,101,"channel",100)
+        with patch.dict(os.environ,{"DISCORD_BOT_TOKEN":"test-only-not-a-real-token"}):
+            pending=W.pack(self.w.r,self.base,101,{},{},"digest")
+            with self.assertRaises(P.ProtectedResource):W.unpack(pending)
+            self.w.r.complete=True
+            packed=W.pack(self.w.r,self.base,101,{},{},"digest")
+            r,data=W.unpack(packed)
+            self.assertEqual(data["control"],101)
+            self.assertTrue(r.complete)
+            changed=packed.replace(b'"control":101',b'"control":102')
+            with self.assertRaises(P.ProtectedResource):W.unpack(changed)
+
+if __name__=="__main__":unittest.main()

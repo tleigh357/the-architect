@@ -17,6 +17,7 @@ import server_language
 import location_topics
 import clean_scene_posts
 import erriad_expansion
+import erriad_writer
 
 TARGET=discord.Object(id=v2.TARGET)
 MENTIONS=discord.AllowedMentions.none()
@@ -275,6 +276,10 @@ class Architect(discord.Client):
         self.initialized=True
         # Audit the explicitly allowlisted expansion guild without any Discord writes.
         await erriad_expansion.audit(self)
+        try:
+            await erriad_writer.register(self)
+        except Exception as e:
+            print('ERRIAD COMMAND REGISTRATION FAILED',type(e).__name__,str(e),flush=True)
         # One-time legacy migrations are not startup maintenance. Persistent views
         # and guild-specific staff commands are still registered by setup_hook.
         if os.getenv('NOCTAVIA_RUN_LEGACY_SETUP') != '1':
