@@ -29,6 +29,24 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.w=W.Writer(self.g,MagicMock(),self.base,self.plan)
         self.w.verify=AsyncMock()
         self.w.receipt=AsyncMock()
+    def test_reference_and_submission_permissions_are_separate(self):
+        roles={"Noctavia · Access":object(),"Noctavia · Staff":object()}
+        for kind in ("forum","text"):
+            readonly=W.resource_access({"type":kind,"policy":"reference"},roles)
+            submit=W.resource_access({"type":kind,"policy":"member-post"},roles)
+            self.assertTrue(readonly["Noctavia · Access"]["view_channel"])
+            self.assertFalse(readonly["Noctavia · Access"]["send_messages"])
+            self.assertFalse(readonly["Noctavia · Access"]["create_public_threads"])
+            self.assertTrue(submit["Noctavia · Access"]["send_messages"])
+            self.assertTrue(submit["Noctavia · Access"]["create_public_threads"])
+            self.assertTrue(readonly["Noctavia · Staff"]["send_messages"])
+            self.assertEqual(set(readonly),set(roles))
+    def test_existing_scene_permissions_remain_specific(self):
+        roles={"Noctavia · Access":object(),"Noctavia · Staff":object()}
+        access={"Noctavia · Access":{"view_channel":True,"send_messages":False}}
+        result=W.resource_access({"type":"text","access":access},roles)
+        self.assertEqual(result["Noctavia · Access"],access["Noctavia · Access"])
+        self.assertTrue(result["Noctavia · Staff"]["send_messages"])
     async def test_create_in_existing_category_refused(self):
         old=types.SimpleNamespace(id=10)
         with self.assertRaises(P.ProtectedResource):
@@ -97,3 +115,4 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(P.ProtectedResource):W.unpack(changed)
 
 if __name__=="__main__":unittest.main()
+

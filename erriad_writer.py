@@ -181,6 +181,100 @@ class Writer:
         await self.receipt()
         return thread
 
+def resource_access(spec,roles):
+    staff={"view_channel":True,"read_message_history":True,"send_messages":True,
+           "send_messages_in_threads":True,"create_public_threads":True}
+    readonly={"view_channel":True,"read_message_history":True,"send_messages":False,
+              "send_messages_in_threads":False,"create_public_threads":False,"create_private_threads":False}
+    if spec.get("policy")=="member-post":
+        access={name:dict(staff,create_private_threads=False) for name in roles}
+    elif spec.get("policy")=="reference" or spec["type"]=="forum":
+        access={name:dict(readonly) for name in roles}
+    else:
+        access=dict(spec.get("access",{}))
+    access["Noctavia · Staff"]=staff
+    return access
+
+def guide_embed(title,description,color=CLARET):
+    e=discord.Embed(title=title,description=DIV+"\n\n"+description,color=color)
+    e.set_footer(text="In Tenebris, Aeternitas · Noctavia")
+    return e
+
+async def seed_writer_resources(w,volumes):
+    link=lambda key:f"<#{w.channels[key].id}>"
+    volume=lambda key:f"[{lib.VOLUMES[key][0]}](https://discord.com/channels/{DEST}/{volumes[key].id})"
+    await w.message(w.channels["character-guide"],embed=guide_embed(
+        "♛  "+v2.gothic("The Character Register"),
+        "*Every name has a place within the history of the realm.*\n\n"
+        "**Create your character**\nChoose a home, species, occupation and social standing; read the relevant lore before claiming titles or magic. "
+        "Noctavia is an independent kingdom on a separate continent from Erriad. Foreign travel and newly proposed species require review.\n\n"
+        "**Application**\nPost a sheet in "+link("character-applications")+". Staff review the character before the dossier is published. "
+        "Do not share sensitive real-life information in the public-to-members forum. Discuss private boundaries directly with staff.\n\n"
+        "**The Sacred Twelve**\nRoyal positions are capped at exactly twelve. Check "+link("royal-registry")+" before requesting a seat; only staff can confirm it. "
+        "Noble relatives and relationships require the other writers' agreement.\n\n"
+        "**Know the world**\n"+volume("III")+" · "+volume("VII")+" · "+link("bestiary-field-guide")+"\n\n"
+        "**After approval**\n"+link("character-dossiers")+" · "+link("plotting-and-connections")))
+    await w.post(w.channels["character-applications"],"Start here · Character application template",
+        guide_embed("❦  Character Application",
+        "Copy the template into a new forum post titled with your character's name. Staff will review it; submission does not confer approval.\n\n"
+        "**Name / aliases:**\n**Age / apparent age:**\n**Species:**\n**Pronouns:**\n**Place of origin and current residence:**\n"
+        "**Occupation, social estate and affiliation:**\n**Titles or royal seat requested (if any):**\n"
+        "**Appearance:**\n**Temperament, motivations and flaws:**\n**History:**\n**Innate magic, limits and costs (if any):**\n"
+        "**Relationships and plot hooks:**\n**Unconfirmed lore requiring review:**\n**Optional portrait / credit:**\n\n"
+        "Do not invent vampiric biological rules, unlimited magic or extra royal seats. Keep private OOC details out of the application. "
+        "Other characters' choices and relationships require consent. See "+link("character-guide")+".",ROSE))
+    await w.post(w.channels["character-dossiers"],"Start here · Approved character dossiers",
+        guide_embed("❦  The Registry of Names",
+        "This archive holds reviewed character sheets. Staff post approved entries using the character's name, current status, species, affiliations, and approved sheet. "
+        "Changes to royal positions, consequential powers or shared canon require review.\n\nApplications belong in "+link("character-applications")+
+        "; seek writing partners in "+link("plotting-and-connections")+".",BLACK_WINE))
+    await w.message(w.channels["plotting-and-connections"],embed=guide_embed("❦  The Writing Parlour",
+        "Introduce an approved character, propose a connection, or invite writers to a scene. "
+        "Include the character name, desired setting and the kind of story you hope to write. Use threads when a discussion needs its own space. "
+        "No relationship, outcome or involvement is assumed without the writer's agreement.",ROSE))
+
+    await w.message(w.channels["field-observations"],embed=guide_embed("❦  The Naturalist's Notebook",
+        "Share observations or propose a creature native to Noctavia's continent. Provide a name, habitat, appearance, behavior, diet, signs of its presence, "
+        "encounter guidance, proposed abilities and any supporting scene or lore reference. Art is welcome with appropriate credit. "
+        "Staff consider proposals before placing confirmed entries in "+link("bestiary-field-guide")+". "
+        "Record rumor, direct observation and verified knowledge separately; no unapproved trait becomes shared canon.",ROSE))
+    field=w.channels["bestiary-field-guide"]
+    await w.post(field,"Start here · Field guide and index",guide_embed("♛  "+v2.gothic("The Noctavian Bestiary"),
+        "*A natural history of the lands beyond the forests, rivers and mountain keeps.*\n\n"
+        "Noctavia occupies a separate continent from Erriad. Its fauna and ecology are catalogued independently; "
+        "an Erriad creature's presence here must not be assumed. Natural wildlife, domesticated animals and extraordinary creatures belong in this guide. "
+        "Playable peoples are not classified as monsters; see "+volume("VII")+" for species and magic.\n\n"
+        "**Reading the records**\n**Manuscript reference** — creatures already mentioned in Noctavian writings; details may still require confirmation.\n"
+        "**Proposed** — a new creative candidate, not canon and not automatically available in RP.\n"
+        "**Approved** — staff-confirmed facts; only staff can publish or revise established entries.\n\n"
+        "Explore the regional posts or submit new records in "+link("field-observations")+". See "+volume("V")+" for the realm's geography.",CLARET))
+    for name,place,body in [
+        ("Forest of Ostrahn · Woodland fauna","forest-of-ostrahn",
+         "**Manuscript reference**\nThe ancient woodland is associated with wolves, wild deer and forest game. Silvanus's wardens oversee the woods and seasonal hunts. "
+         "Travelers may encounter tracks, distant calls and signs of foraging; no supernatural pack behavior is established."),
+        ("Dravennic Range · Highland fauna","dravennic-range",
+         "**Manuscript reference**\nMountain wolves feature in the realm's historical and frontier accounts. The high passes are a harsh, rocky habitat; "
+         "a writer should distinguish ordinary animal behavior from rumors of unusual mountain beasts."),
+        ("Vauclaire Basin · Hearth and pasture","vauclaire-basin",
+         "**Manuscript reference**\nOxen, sheep, cattle, horses and hunting hounds belong to the working landscape described in accounts of everyday life. "
+         "Domestic animals serve transport, farming and household livelihoods; uncommon breeds require review."),
+        ("Lake Orsanne · Freshwater life","lake-orsanne",
+         "**Manuscript reference**\nNoctavia's rivers and inland waters support fishing; river pike appears in descriptions of market goods. "
+         "Lake-specific species, spawning grounds and exceptional wildlife have not yet been established."),
+        ("Coast of Merault · Maritime life","coast-of-merault",
+         "**Manuscript reference**\nThe coastal economy includes fishing and imported sea-eels in literary descriptions. Exact marine ranges, migrations and "
+         "any extraordinary sea creatures remain open for approval; no cross-continental wildlife is assumed."),
+    ]:
+        await w.post(field,name,guide_embed("❦  "+name,body+"\n\n**Habitat:** "+link(place),BLACK_WINE))
+    await w.post(field,"Proposed fauna · Awaiting review",guide_embed("❦  Notes for the Field Naturalist",
+        "**Creative candidates — not canon.** Staff may accept, change or reject these ideas before use.\n\n"
+        "**Ostrahn brushhart** — a small, thick-coated forest deer with branching ears and compact antlers; browse among roots and dense undergrowth.\n"
+        "**Dravennic slatewing** — a broad-winged cliff bird with slate-grey plumage, nesting on rocky ledges.\n"
+        "**Orsanne reedcat** — a modest marsh-dwelling predator with mottled brown fur and long, narrow paws.\n"
+        "**Merault silverback skate** — a flat-bodied coastal fish with a pale, silvery dorsal surface.\n\n"
+        "No extraordinary abilities, rarity, dangerous encounters or player-character consequences are implied. "
+        "Propose full entries in "+link("field-observations")+".",ROSE))
+
 async def perform(g,client,actor_id,expected):
     if g.id!=DEST or not await A.may_import(g,actor_id):
         raise P.ProtectedResource("only Erriad owner or designated moderators may approve")
@@ -199,36 +293,31 @@ async def perform(g,client,actor_id,expected):
     await w.receipt()
     print("ERRIAD IMPORT STARTED authorized actor",actor_id,"approved digest",expected,flush=True)
     for spec in plan["roles"]:await w.role(spec)
-    staff={"view_channel":True,"read_message_history":True,"send_messages":True,"send_messages_in_threads":True,
-           "create_public_threads":True}
-    readonly={"view_channel":True,"read_message_history":True,"send_messages":False,"send_messages_in_threads":False,
-              "create_public_threads":False,"create_private_threads":False}
-    reference={name:readonly for name in w.roles}
-    reference["Noctavia · Staff"]=staff
-    registry=await w.channel(c,next(x for x in admin["channels"] if x["key"]=="royal-registry"),reference)
-    roster=royal.embeds()
-    for e,color in zip(roster,(CLARET,CRIMSON,BLACK_WINE,ROSE)):e.colour=discord.Colour(color)
-    await w.message(registry,embeds=roster)
     for cat_spec in plan["categories"][:-1]:
         access={}
         for spec in cat_spec["channels"]:
-            for role in spec.get("access",reference if spec["type"]=="forum" else {}):
+            for role in resource_access(spec,w.roles):
                 access[role]={"view_channel":True}
         access["Noctavia · Staff"]={"view_channel":True}
         newcat=await w.category(cat_spec["name"],access)
         for spec in cat_spec["channels"]:
-            p=dict(reference if spec["type"]=="forum" else spec.get("access",{}))
-            p["Noctavia · Staff"]=staff
-            await w.channel(newcat,spec,p)
+            await w.channel(newcat,spec,resource_access(spec,w.roles))
+    registry=w.channels["royal-registry"]
+    roster=royal.embeds()
+    for e,color in zip(roster,(CLARET,CRIMSON,BLACK_WINE,ROSE)):e.colour=discord.Colour(color)
+    await w.message(registry,embeds=roster)
     forum=w.channels["royal-library"]
     volume_threads={}
     for index,key in enumerate(lib.VOLUMES):
         e=lib.embed(key)
         e.description=e.description.replace("Use the location forums to start scenes","Use the location channels to start scenes")
+        if key in ("I","V","IX"):
+            e.description+="\n\n**Geographical clarification:** Noctavia and Erriad occupy separate continents. Earlier draft references to a shared continent or land border are superseded. Exact routes, travel times and bilateral treaties remain undecided."
         e.title="❦  "+key+" · "+v2.small(lib.VOLUMES[key][0])
         e.colour=discord.Colour(VOLUME_COLORS[index])
         e.description=DIV+"\n\n"+e.description
         relevant=[w.channels[k] for k in lib.VOLUMES[key][4] if k in w.channels]
+        if key in ("V","VII"):relevant.append(w.channels["bestiary-field-guide"])
         if relevant:e.add_field(name="Places in Noctavia",value=" · ".join(f"<#{ch.id}>" for ch in relevant),inline=False)
         e.set_footer(text="In Tenebris, Aeternitas · "+key)
         thread=await w.post(forum,key+" · "+lib.VOLUMES[key][0],e)
@@ -236,6 +325,7 @@ async def perform(g,client,actor_id,expected):
         doc=docs[key]
         await w.message(thread,content="**Full literary manuscript** · development draft, not ratified canon.",
                         file=discord.File(io.BytesIO(doc["data"]),filename=doc["filename"]))
+    await seed_writer_resources(w,volume_threads)
     idx=lib.embed("INDEX")
     idx.title="♛  "+v2.gothic("The Royal Library of Noctavia")
     idx.colour=discord.Colour(CLARET)
@@ -245,7 +335,7 @@ async def perform(g,client,actor_id,expected):
     for row in plan["categories"][1:-1]:
         title=row["name"].removeprefix("〘 ").removesuffix(" 〙").split(" — ",1)[-1]
         idx.add_field(name=title,value=" · ".join(f"<#{w.channels[x['key']].id}>" for x in row["channels"]),inline=False)
-    idx.add_field(name="The Sacred Twelve",value=f"<#{registry.id}>",inline=False)
+    idx.add_field(name="Natural History",value=f"<#{w.channels['bestiary-field-guide'].id}> · <#{w.channels['field-observations'].id}>",inline=False)
     await w.post(forum,"Start here · Library index",idx)
     vol_map={3:"V",4:"V",5:"III",6:"II",7:"X",8:"III",9:"VIII"}
     for i,places in A.locations.LOCATIONS.items():
@@ -480,3 +570,4 @@ async def register(client):
     for command in (preview_command,import_command,edit_location,edit_lore,royal_slot,edit_category,edit_role):client.tree.add_command(command,guild=TARGET)
     await client.tree.sync(guild=TARGET)
     print("ERRIAD OWNER AND DESIGNATED MODERATOR COMMANDS READY; no automatic import",flush=True)
+

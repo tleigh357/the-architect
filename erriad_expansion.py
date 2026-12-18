@@ -135,11 +135,22 @@ async def preview(client,destination):
             channels.append({"key":key,"source":c.id,"type":"text","name":c.name,"topic":c.topic,
                              "nsfw":c.nsfw,"access":acl(c)})
         categories.append({"name":category_name(index),"channels":channels})
-    categories.insert(0,{"name":category_name(1),"channels":[{"key":"royal-library","type":"forum","name":scenes.styled("royal-library",prefix="✦・"),"volumes":list(library.VOLUMES)}]})
-    # Keep general community, rules, character applications, and shared channels
-    # in their existing server; add only realm-specific administrative spaces.
+    # Distinct continent: the destination receives an independent natural history
+    # and writer onboarding area. Neither reuses any existing Erriad channel.
+    def resource(key,kind,topic,policy="reference"):
+        return {"key":key,"type":kind,"name":scenes.styled(key,prefix="✦・" if kind=="forum" else "✧・"),
+                "topic":topic,"policy":policy}
+    categories.insert(0,{"name":category_name(1),"channels":[
+        {"key":"royal-library","type":"forum","name":scenes.styled("royal-library",prefix="✦・"),"volumes":list(library.VOLUMES)},
+        resource("bestiary-field-guide","forum","The natural history of Noctavia's continent: regional wildlife, field identification, ecology and reviewed creature records."),
+        resource("field-observations","text","Submit sightings, illustrations and proposed species here for staff review. A sighting is not established canon.","member-post")]})
+    categories.insert(1,{"name":"〘 "+v2.small("NOCTAVIA — CHARACTERS")+" 〙","channels":[
+        resource("character-guide","text","A writer's guide to creating a character in Noctavia. Templates, canon boundaries and approval steps."),
+        resource("character-applications","forum","Submit a character sheet for Noctavian staff review. Posts are visible to members with access.","member-post"),
+        resource("character-dossiers","forum","The registry of staff-approved Noctavian character dossiers."),
+        resource("royal-registry","text","The twelve fixed royal dignities and their current availability."),
+        resource("plotting-and-connections","text","Find writing partners, develop character connections and discuss prospective scenes.","member-post")]})
     categories.append({"name":"〘 "+v2.small("NOCTAVIA — ADMINISTRATION")+" 〙","channels":[
-        {"key":"royal-registry","type":"text","name":scenes.styled("royal-registry")},
         {"key":"expansion-control","type":"text","name":scenes.styled("expansion-control")} ]})
     newroles=[{"name":name,"color":ROLE_COLOR.get(name.removeprefix("Noctavia · "),0xB16B7F)} for name in role_map]
     total_new=len(categories)+sum(len(c["channels"]) for c in categories)
@@ -161,7 +172,7 @@ async def preview(client,destination):
     if missing:blockers.append("missing permissions: "+", ".join(missing))
     # The ten full manuscripts are server-side, not user messages or staff appendices.
     volumes=await public_manuscripts(source,client,src_ch)
-    plan={"version":1,"destination":DESTINATION,"source":SOURCE,
+    plan={"version":2,"destination":DESTINATION,"source":SOURCE,
           "baseline_digest":policy.digest(base),"theme":THEME,"categories":categories,"roles":newroles,
           "moderators":[{"id":r.id,"name":r.name,"administrator":r.permissions.administrator} for r in sorted(moderator_roles,key=lambda r:r.id)],
           "manuscripts":volumes,"new_channel_count":total_new,"blockers":blockers}
@@ -188,3 +199,4 @@ async def audit(client):
               "No writes at startup; owner or explicitly designated moderator confirmation required",flush=True)
     except Exception as exc:
         print("ERRIAD AUDIT BLOCKED",type(exc).__name__,str(exc),"zero writes",flush=True)
+
