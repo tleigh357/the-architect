@@ -1,6 +1,7 @@
 """Lana's create-only Erriad scaffold. No rename, delete, conversion, or message API writes."""
 import io
 import hmac
+import html
 import json
 import unicodedata
 from collections import Counter
@@ -26,7 +27,7 @@ LAYOUT=(
 )
 SMALL_REVERSE=str.maketrans("ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘQʀꜱᴛᴜᴠᴡxʏᴢ","abcdefghijklmnopqrstuvwxyz")
 def normalized(s):
-    return " ".join(unicodedata.normalize("NFKC",s).translate(SMALL_REVERSE).casefold().split())
+    return " ".join(unicodedata.normalize("NFKC",html.unescape(s)).translate(SMALL_REVERSE).casefold().replace("\u200b","").replace("\u200e","").replace("\u200f","").replace("＆","&").replace(" and "," & ").split())
 def cats(raw):
     return sorted((x for x in raw if x.get("type")==4),key=lambda x:(int(x.get("position",0)),int(x["id"])))
 def block_order(raw,noctavia_ids):
@@ -54,11 +55,7 @@ async def signed_noctavia(g,client,W,raw):
 
 def source_matches(categories,suffix):
     return [c for c in categories if normalized(c["name"]).endswith(suffix)
-            and (suffix=="kingdom rp" or "fantasy" in normalized(c["name"]))]
-def source_for(old_categories,suffix):
-    found=source_matches(old_categories,suffix)
-    if len(found)!=1:raise P.ProtectedResource("legacy permission source missing or ambiguous: "+suffix)
-    return found[0]
+            and (suffix=="kingdom rp" or "fantasy" in normalized(c["name"]) or normalized(c["name"])==suffix)]
 def choose_source(old_categories,original_categories,suffix):
     current=source_matches(old_categories,suffix)
     if len(current)>1:raise P.ProtectedResource("ambiguous live permission source: "+suffix)
@@ -66,9 +63,24 @@ def choose_source(old_categories,original_categories,suffix):
     original=source_matches(original_categories,suffix)
     if len(original)>1:raise P.ProtectedResource("ambiguous signed permission source: "+suffix)
     if original:return original[0],"signed original snapshot"
-    # Legacy category was removed or renamed before our pre-import snapshot.
-    # Use the surviving Erriad lore access gate, never a broad open-world gate.
-    return source_for(old_categories,"kingdom lore & information"),"fallback Erriad lore access; staff must review posting permissions"
+    # A removed or renamed legacy category is not authorization to copy a
+    # broader role gate. Start empty replacement areas private to known staff.
+    return None,"staff-only fallback; original permission source unavailable"
+
+def fallback_staff_acl(g,client,W,roles):
+    def row(rid,kind,**flags):
+        ow=discord.PermissionOverwrite(**flags)
+        allow,deny=ow.pair()
+        return {"id":str(rid),"type":kind,"allow":str(allow.value),"deny":str(deny.value)}
+    flags=dict(view_channel=True,read_message_history=True,send_messages=True,
+               send_messages_in_threads=True,create_public_threads=True)
+    result=[row(g.id,0,view_channel=False),
+            row(client.user.id,1,**flags,embed_links=True,attach_files=True,manage_threads=True)]
+    # Same live-audited moderator allowlist as the Noctavia import.
+    for role in W.A.staff_roles(roles):
+        if role.id!=g.id and not role.permissions.administrator:
+            result.append(row(role.id,0,**flags))
+    return result
 
 async def preview(g,client,W):
     if g.id!=P.DESTINATION:raise P.ProtectedResource("wrong guild")
@@ -91,12 +103,12 @@ async def preview(g,client,W):
         # exact requested title. Keep it and create a separately owned copy.
         matches=[c for c in old_categories if c["name"].casefold()==name.casefold()]
         source,origin=choose_source(old_categories,original_categories,suffix)
-        if matches and (title!="Kingdom RP" or len(matches)!=1 or matches[0]["id"]!=source["id"]):
+        if matches and (title!="Kingdom RP" or len(matches)!=1 or source is None or matches[0]["id"]!=source["id"]):
             raise P.ProtectedResource("matching new category already exists; never duplicate blindly: "+name)
-        prior_acl=source.get("permission_overwrites",[])
+        prior_acl=source.get("permission_overwrites",[]) if source is not None else fallback_staff_acl(g,client,W,roles)
         omitted=[str(x["id"]) for x in prior_acl if int(x["type"])==0 and int(x["id"]) not in current_role_ids]
         acl=sorted((x for x in prior_acl if str(x["id"]) not in omitted),key=lambda x:(str(x["type"]),str(x["id"])))
-        planned.append({"name":name,"permission_source":{"id":int(source["id"]),"name":source["name"],"origin":origin,"omitted_deleted_role_overwrites":omitted},
+        planned.append({"name":name,"permission_source":{"id":int(source["id"]) if source is not None else None,"name":source["name"] if source is not None else "Verified staff only","origin":origin,"omitted_deleted_role_overwrites":omitted},
                         "overwrites":acl,"channels":[{"name":CHANNEL_PREFIX+key,"type":kind} for key,kind in items]})
     count=len(planned)+sum(len(x["channels"]) for x in planned)
     if len(raw)+count>500:raise P.ProtectedResource("channel limit")
@@ -199,6 +211,7 @@ async def register(client,W):
             detail="\n".join(f"• {c['name']} — {len(c['channels'])} channels; permissions from {c['permission_source']['name']} ({c['permission_source']['origin']})" for c in plan["categories"])
             await i.followup.send("**Create-only preview; nothing changed.**\n"+detail+
                 "\nThe four new categories will sit below existing Erriad and above Noctavia. Originals remain in place; no message transfers. "+
+                "Any staff-only fallback category remains hidden from ordinary members until staff explicitly set permissions on that new category. "+
                 "New Twilight Wilds and Brightwater are empty forums; their original RP remains untouched.\nApproval digest: `"+P.digest(plan)+"`\nUse /erriad-layout-create with this digest.",
                 file=discord.File(io.BytesIO(P.canonical(plan)),filename="Erriad-New-Layout-Preview.json"),ephemeral=True)
         except Exception as e:
