@@ -377,6 +377,103 @@ async def publish_forum_posts(g,client,W,actor):
     print("ERRIAD FORUM POSTS COMPLETE",created,"created",skipped,"preserved",total,"verified; no originals modified",flush=True)
     return created,skipped,total
 
+
+SHARED_NAME="☀ ☾ | Shared Systems"
+SHARED_CHANNELS=(
+    ("currency-system","forum","Shared currency rules, denominations and exchange for Erriad and Noctavia."),
+    ("combat-system","forum","Shared combat rules, mechanics and reference materials."),
+    ("gold-balances","text","Staff-maintained character gold balances for both kingdoms."),
+    ("transaction-log","text","Shared record of transactions and adjustments."),
+    ("combat-ledger","text","Shared record of combat encounters and outcomes."),
+)
+
+def shared_name_matches(name):
+    return normalized(name).endswith("shared systems")
+
+def shared_anchor(raw):
+    matching=[c for c in cats(raw) if normalized(c["name"]).startswith("staff") and normalized(c["name"]).endswith("the crew")]
+    return matching[0] if len(matching)==1 else None
+
+async def create_shared(g,client,W,actor,selected_roles):
+    if g.id!=P.DESTINATION or not await W.A.may_import(g,actor):
+        raise P.ProtectedResource("Equinox authorized staff only")
+    raw=await g._state.http.get_all_guild_channels(g.id)
+    roles=await g.fetch_roles()
+    baseline=W.A.snapshot_channels(raw,roles)
+    if any(c["type"]==4 and shared_name_matches(c["name"]) for c in raw):
+        raise P.ProtectedResource("Shared Systems category already exists; no duplicates will be created")
+    if len(raw)+1+len(SHARED_CHANNELS)>500:
+        raise P.ProtectedResource("server channel limit")
+    if "COMMUNITY" not in g.features:
+        raise P.ProtectedResource("forum creation requires Community")
+    if not (await g.fetch_member(client.user.id)).guild_permissions.manage_channels:
+        raise P.ProtectedResource("bot lacks channel management")
+    # New channels only. Leave existing roles, bot configurations, and
+    # economic/combat channels untouched.
+    rolemap={r.id:r for r in roles}
+    selected_ids={r.id for r in selected_roles if r is not None}
+    if any(rid not in rolemap or rid==g.id or rolemap[rid].managed for rid in selected_ids):
+        raise P.ProtectedResource("select a current non-managed member role, not @everyone")
+    acl=fallback_staff_acl(g,client,W,roles)
+    # Members, if explicitly selected by staff, can read the shared reference
+    # and ledgers. Staff and administrator access retain their posting rights.
+    denied=discord.PermissionOverwrite(view_channel=False,send_messages=False,
+        send_messages_in_threads=False,create_public_threads=False,create_private_threads=False)
+    allow,deny=denied.pair()
+    acl[0]={"id":str(g.id),"type":0,"allow":str(allow.value),"deny":str(deny.value)}
+    existing_role_ids={int(row["id"]) for row in acl if int(row["type"])==0}
+    for rid in sorted(selected_ids-existing_role_ids):
+        allow,deny=discord.PermissionOverwrite(view_channel=True,read_message_history=True).pair()
+        acl.append({"id":str(rid),"type":0,"allow":str(allow.value),"deny":str(deny.value)})
+    expected_acl=acl_fingerprint(acl)
+    overwrites=await resolve_overwrites(g,acl)
+    protected_ids={int(k) for section in ("channels","roles") for k in baseline[section]}
+    anchor=shared_anchor(raw)
+    position=max((int(c["position"]) for c in cats(raw)),default=-1)+1
+    print("SHARED SYSTEMS STARTED",actor,"reader roles",sorted(selected_ids),flush=True)
+    category=await g.create_category(name=SHARED_NAME,position=position,overwrites=overwrites,reason="Approved new Shared Systems category; additions only")
+    if category.guild.id!=g.id or category.id in protected_ids:raise P.ProtectedResource("unexpected category creation result")
+    made={category.id:("category",SHARED_NAME)}
+    print("SHARED SYSTEMS CREATED",category.id,"category",category.name,flush=True)
+    for name,kind,topic in SHARED_CHANNELS:
+        kwargs=dict(name=name,category=category,topic=topic,overwrites=overwrites,reason="Approved new Shared Systems channel; additions only")
+        if kind=="forum":ch=await g.create_forum(**kwargs,default_layout=discord.ForumLayoutType.list_view)
+        else:ch=await g.create_text_channel(**kwargs)
+        if ch.guild.id!=g.id or ch.category_id!=category.id or ch.id in protected_ids or ch.id in made:
+            raise P.ProtectedResource("unexpected new channel result")
+        made[ch.id]=(kind,name)
+        print("SHARED SYSTEMS CREATED",ch.id,kind,name,flush=True)
+    async def verify():
+        fresh=await g._state.http.get_all_guild_channels(g.id)
+        P.verify_protected(baseline,W.A.snapshot_channels(fresh,await g.fetch_roles()))
+        current={int(c["id"]):c for c in fresh}
+        for cid,(kind,name) in made.items():
+            c=current.get(cid)
+            if not c or c["name"]!=name or c["type"]!={"category":4,"forum":15,"text":0}[kind] or acl_fingerprint(c.get("permission_overwrites",[]))!=expected_acl:
+                raise P.ProtectedResource("new Shared Systems resource readback differs")
+            if kind!="category" and int(c.get("parent_id") or 0)!=category.id:
+                raise P.ProtectedResource("new channel parent differs")
+        return fresh
+    fresh=await verify()
+    # Prefer the boundary above Staff: write only the new category ID. If
+    # staff renamed its category or Discord cannot place it, preserve the new
+    # category and report its actual position rather than altering originals.
+    placed=False
+    if anchor is not None:
+        anchor_id=int(anchor["id"])
+        desired=before_order([int(c["id"]) for c in cats(fresh)],category.id,anchor_id)
+        index=desired.index(category.id)
+        rawcats={int(c["id"]):c for c in cats(fresh)}
+        candidates=([int(rawcats[desired[index-1]]["position"])] if index else [])+[int(rawcats[anchor_id]["position"])-1,index,int(rawcats[anchor_id]["position"])]
+        for pos in dict.fromkeys(candidates):
+            if [int(c["id"]) for c in cats(fresh)]==desired:break
+            if pos<0:continue
+            await g._state.http.bulk_channel_update(g.id,[{"id":category.id,"position":pos}],reason="Position only the new Shared Systems category")
+            fresh=await verify()
+        placed=[int(c["id"]) for c in cats(fresh)]==desired
+    print("SHARED SYSTEMS COMPLETE",category.id,"five channels verified; above staff",placed,"original server preserved",flush=True)
+    return category.id,placed,len(selected_ids)
+
 async def register(client,W):
     target=discord.Object(id=P.DESTINATION)
     @app_commands.command(name="erriad-layout-preview",description="Preview Lana's new additive Erriad categories without changing existing channels")
@@ -436,6 +533,23 @@ async def register(client,W):
             except Exception as e:
                 print("ERRIAD FORUM POSTS STOPPED",type(e).__name__,str(e),flush=True)
                 await i.followup.send("Stopped: "+str(e)+". Existing forum posts were not deleted or edited. The command skips matching titles on retry.",ephemeral=True)
+    @app_commands.command(name="shared-systems-create",description="Create the shared currency/combat category and five channels; additions only")
+    @app_commands.describe(member_role="Optional first member role with read-only access",second_member_role="Optional second kingdom member role with read-only access")
+    @app_commands.default_permissions(manage_messages=True)
+    async def shared_command(i:discord.Interaction,member_role:discord.Role=None,second_member_role:discord.Role=None):
+        if i.guild_id!=P.DESTINATION or i.guild is None:return await i.response.send_message("Wrong server.",ephemeral=True)
+        await i.response.defer(ephemeral=True,thinking=True)
+        if W.LOCK.locked():return await i.followup.send("Another operation is running; do not retry yet.",ephemeral=True)
+        async with W.LOCK:
+            try:
+                cid,placed,readers=await create_shared(i.guild,client,W,i.user.id,(member_role,second_member_role))
+                access=f"{readers} selected member role(s) have read-only access." if readers else "Staff-only until member access is configured."
+                where="Positioned above Staff." if placed else "Created; review placement in the sidebar."
+                await i.followup.send(f"Shared Systems created: <#{cid}> with two forums and three text channels. {where} {access} All existing server resources preserved.",ephemeral=True)
+            except Exception as e:
+                print("SHARED SYSTEMS STOPPED",type(e).__name__,str(e),flush=True)
+                await i.followup.send("Stopped: "+str(e)+". No existing channels deleted or edited. If the category exists, do not retry before review.",ephemeral=True)
+    client.tree.add_command(shared_command,guild=target)
     client.tree.add_command(forum_posts_command,guild=target)
     client.tree.add_command(finish_command,guild=target)
     client.tree.add_command(preview_command,guild=target)
