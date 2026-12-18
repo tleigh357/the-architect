@@ -281,6 +281,102 @@ async def finish_placement(g,client,W,actor):
     print("ERRIAD LAYOUT FINISH COMPLETE 4 categories, 29 channels verified; existing server preserved",flush=True)
     return len(newids)
 
+
+# Lana's arrowed forum posts. Fixed to the audited new Erriad forum IDs,
+# never the old/original forums or the Noctavia expansion.
+FORUM_POSTS=(
+    (1583333243682562108,"history-and-lore",("Origins of Erriad","Historical Timeline","Historical Events","The Fall of Draconia","Myths & Legends","Origins of Magic")),
+    (1583333246798663750,"gods-and-religion",("Gods & Deities","Religious Beliefs","Worship & Rituals","Sacred Places")),
+    (1583333248249892926,"life-in-erriad",("Daily Life","Culture & Traditions","Laws & Punishments","Social Classes","Education & Languages","Medicine & Healing","Fashion & Architecture","Food & Cuisine","Holidays & Celebrations","Calendar & Seasons","Travel & Transportation","Time Travel")),
+    (1583333261801820220,"the-monarchy",("House Nyscoria","Royal Family","Line of Succession","Royal History")),
+    (1583333263773016175,"the-royal-court",("Royal Council","Royal Military","Court Appointments","Available Positions","Court Etiquette")),
+    (1583333265560051794,"nobility",("Noble Hierarchy","Noble Houses","Titles & Privileges")),
+    (1583333267149422642,"royal-decrees",("Royal Announcements","Royal Appointments","Changes to Kingdom Laws")),
+    (1583333270513524749,"sevencross",("The Ruby Flame","Marketplace","Blacksmith's Forge","Apothecary","Village Square","Private Residences","Village Outskirts")),
+    (1583333272887500832,"brightwater",("Harbor & Docks","Marketplace","Taverns & Inns","Beaches","Private Residences")),
+    (1583333274984390728,"gulf-of-fate",("Harbor & Docks","Lighthouse","Marketplace","Coastal Outskirts")),
+    (1583333276389474315,"mount-olive",("Dwarven Cities","Dragon Holds","Mountain Passes","Waterfall of the First God")),
+    (1583333277840965764,"twilight-wilds",("Woodland Trails","Iyana's Woodland Retreat","Melaria's Birch Grove","Caves & Caverns","Uncharted Wilderness")),
+    (1583333281490014238,"eryndel",("Elven Village","Tree Dwellings","Woodland Bridges","Waterfalls")),
+    (1583333282613956659,"wysteria",("Fae Meadows","Flowering Woodlands","Fae Residences")),
+)
+def post_title_key(name):
+    return unicodedata.normalize("NFKC",name).strip().casefold()
+
+async def thread_inventory(g,forums):
+    # Fresh active index plus a complete public archived listing for these
+    # specific forums. A matching existing title is retained, never rewritten.
+    result={f.id:{} for f in forums}
+    for t in await g.active_threads():
+        if t.parent_id in result:
+            result[t.parent_id][t.id]=t
+    for f in forums:
+        async for t in f.archived_threads(limit=None):
+            if t.parent_id!=f.id:raise P.ProtectedResource("forum archive returned foreign parent")
+            result[f.id][t.id]=t
+    return {fid:{post_title_key(t.name) for t in entries.values()} for fid,entries in result.items()}
+
+async def publish_forum_posts(g,client,W,actor):
+    if g.id!=P.DESTINATION or not await W.A.may_import(g,actor):
+        raise P.ProtectedResource("Erriad authorized staff only")
+    raw=await g._state.http.get_all_guild_channels(g.id)
+    registry,_=await signed_noctavia(g,client,W,raw)
+    if not registry.complete:raise P.ProtectedResource("Noctavia receipt is incomplete")
+    baseline=W.A.snapshot_channels(raw,await g.fetch_roles())
+    live={int(c["id"]):c for c in raw}
+    approved={}
+    for cat_id,children,(_,_,specs) in zip(RECOVERY_CATEGORIES,RECOVERY_CHILDREN,LAYOUT):
+        for child,(key,kind) in zip(children,specs):
+            if kind=="forum":approved[child]=(cat_id,key)
+    targets=[]
+    member=await g.fetch_member(client.user.id)
+    for fid,key,names in FORUM_POSTS:
+        match=approved.get(fid)
+        if not match or match[1]!=key or fid in registry.owned or fid in registry.protected:
+            raise P.ProtectedResource("forum is outside the approved Erriad creation")
+        parent=match[0]
+        channel=live.get(fid)
+        if not channel or channel["type"]!=15 or int(channel.get("parent_id") or 0)!=parent or channel["name"]!=CHANNEL_PREFIX+key:
+            raise P.ProtectedResource("approved forum missing, renamed or moved: "+key)
+        forum=await client.fetch_channel(fid)
+        if not isinstance(forum,discord.ForumChannel) or forum.guild.id!=g.id or forum.category_id!=parent:
+            raise P.ProtectedResource("forum identity differs")
+        permissions=forum.permissions_for(member)
+        if not (permissions.view_channel and permissions.read_message_history and permissions.send_messages):
+            raise P.ProtectedResource("bot cannot create forum posts: "+key)
+        if getattr(forum.flags,"require_tag",False):
+            raise P.ProtectedResource("staff enabled required tags; review "+key)
+        targets.append((forum,key,names))
+    forums=[f for f,_,_ in targets]
+    existing=await thread_inventory(g,forums)
+    total=sum(len(names) for _,_,names in targets)
+    created=0; skipped=0
+    print("ERRIAD FORUM POSTS START",actor,"total",total,"forums",len(forums),flush=True)
+    for forum,key,names in targets:
+        for name in names:
+            k=post_title_key(name)
+            # Also look at the live gateway cache for posts staff may have
+            # created after the initial index. Never modify existing threads.
+            if k in existing[forum.id] or any(post_title_key(t.name)==k for t in forum.threads):
+                skipped+=1
+                continue
+            content=("Use this post for in-character scenes at this location. Coordinate with other writers before joining an ongoing scene."
+                     if forum.category_id==RECOVERY_CATEGORIES[3] else
+                     "Reserved for approved Erriad lore and reference material. Add the relevant information here.")
+            result=await forum.create_thread(name=name,content=content,allowed_mentions=discord.AllowedMentions.none(),reason="Approved Erriad forum starter posts; additions only",auto_archive_duration=10080)
+            thread=result.thread
+            if thread.guild.id!=g.id or thread.parent_id!=forum.id or thread.name!=name or result.message.author.id!=client.user.id:
+                raise P.ProtectedResource("new forum post readback differs")
+            existing[forum.id].add(k);created+=1
+            print("ERRIAD FORUM POST CREATED",thread.id,"parent",forum.id,name,flush=True)
+    unseen=await thread_inventory(g,forums)
+    for forum,key,names in targets:
+        if any(post_title_key(n) not in unseen[forum.id] for n in names):
+            raise P.ProtectedResource("forum post verification incomplete: "+key)
+    P.verify_protected(baseline,W.A.snapshot_channels(await g._state.http.get_all_guild_channels(g.id),await g.fetch_roles()))
+    print("ERRIAD FORUM POSTS COMPLETE",created,"created",skipped,"preserved",total,"verified; no originals modified",flush=True)
+    return created,skipped,total
+
 async def register(client,W):
     target=discord.Object(id=P.DESTINATION)
     @app_commands.command(name="erriad-layout-preview",description="Preview Lana's new additive Erriad categories without changing existing channels")
@@ -327,6 +423,20 @@ async def register(client,W):
             except Exception as e:
                 print("ERRIAD LAYOUT FINISH STOPPED",type(e).__name__,str(e),flush=True)
                 await i.followup.send("Placement stopped: "+str(e)+". No deletion or recreation performed.",ephemeral=True)
+    @app_commands.command(name="erriad-forum-posts",description="Add Lana's requested starter threads inside the new Erriad forums only")
+    @app_commands.default_permissions(manage_messages=True)
+    async def forum_posts_command(i:discord.Interaction):
+        if i.guild_id!=P.DESTINATION or i.guild is None:return await i.response.send_message("Wrong server.",ephemeral=True)
+        await i.response.defer(ephemeral=True,thinking=True)
+        if W.LOCK.locked():return await i.followup.send("Another operation is running; do not retry yet.",ephemeral=True)
+        async with W.LOCK:
+            try:
+                created,skipped,total=await publish_forum_posts(i.guild,client,W,i.user.id)
+                await i.followup.send(f"Erriad forum posts verified: {total} requested titles, {created} created, {skipped} existing retained. No existing channels or messages modified.",ephemeral=True)
+            except Exception as e:
+                print("ERRIAD FORUM POSTS STOPPED",type(e).__name__,str(e),flush=True)
+                await i.followup.send("Stopped: "+str(e)+". Existing forum posts were not deleted or edited. The command skips matching titles on retry.",ephemeral=True)
+    client.tree.add_command(forum_posts_command,guild=target)
     client.tree.add_command(finish_command,guild=target)
     client.tree.add_command(preview_command,guild=target)
     client.tree.add_command(create_command,guild=target)
