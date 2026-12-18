@@ -16,6 +16,7 @@ import scene_channels
 import server_language
 import location_topics
 import clean_scene_posts
+import erriad_expansion
 
 TARGET=discord.Object(id=v2.TARGET)
 MENTIONS=discord.AllowedMentions.none()
@@ -272,6 +273,13 @@ class Architect(discord.Client):
     async def on_ready(self):
         if self.initialized:return
         self.initialized=True
+        # Audit the explicitly allowlisted expansion guild without any Discord writes.
+        await erriad_expansion.audit(self)
+        # One-time legacy migrations are not startup maintenance. Persistent views
+        # and guild-specific staff commands are still registered by setup_hook.
+        if os.getenv('NOCTAVIA_RUN_LEGACY_SETUP') != '1':
+            print('ARCHITECT STAFF CONTROLS ONLINE; legacy setup disabled',flush=True)
+            return
         try:
             g=self.get_guild(v2.TARGET)
             if g is None:raise RuntimeError("Target guild missing")
