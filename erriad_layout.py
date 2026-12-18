@@ -390,9 +390,18 @@ SHARED_CHANNELS=(
 def shared_name_matches(name):
     return normalized(name).endswith("shared systems")
 
-def shared_anchor(raw):
-    matching=[c for c in cats(raw) if normalized(c["name"]).startswith("staff") and normalized(c["name"]).endswith("the crew")]
-    return matching[0] if len(matching)==1 else None
+def shared_anchor(raw,noctavia_ids):
+    # The first live Noctavia category is the boundary; a later Noctavia
+    # administration category may have been manually placed below Staff.
+    ordered=cats(raw)
+    ids=[int(c["id"]) for c in ordered]
+    first=next((c for c in ordered if int(c["id"]) in noctavia_ids),None)
+    if first is None:
+        raise P.ProtectedResource("Noctavia boundary unavailable")
+    at=ids.index(int(first["id"]))
+    if not set(RECOVERY_CATEGORIES).issubset(ids[:at]):
+        raise P.ProtectedResource("Erriad categories are not all above Noctavia; review before creating")
+    return first
 
 async def create_shared(g,client,W,actor,selected_roles):
     if g.id!=P.DESTINATION or not await W.A.may_import(g,actor):
@@ -428,7 +437,9 @@ async def create_shared(g,client,W,actor,selected_roles):
     expected_acl=acl_fingerprint(acl)
     overwrites=await resolve_overwrites(g,acl)
     protected_ids={int(k) for section in ("channels","roles") for k in baseline[section]}
-    anchor=shared_anchor(raw)
+    registry,_=await signed_noctavia(g,client,W,raw)
+    if not registry.complete:raise P.ProtectedResource("Noctavia boundary is not complete")
+    anchor=shared_anchor(raw,{cid for cid,record in registry.owned.items() if record["kind"]=="category"})
     position=max((int(c["position"]) for c in cats(raw)),default=-1)+1
     print("SHARED SYSTEMS STARTED",actor,"reader roles",sorted(selected_ids),flush=True)
     category=await g.create_category(name=SHARED_NAME,position=position,overwrites=overwrites,reason="Approved new Shared Systems category; additions only")
@@ -455,9 +466,8 @@ async def create_shared(g,client,W,actor,selected_roles):
                 raise P.ProtectedResource("new channel parent differs")
         return fresh
     fresh=await verify()
-    # Prefer the boundary above Staff: write only the new category ID. If
-    # staff renamed its category or Discord cannot place it, preserve the new
-    # category and report its actual position rather than altering originals.
+    # Shared Systems belongs below Erriad and above the first Noctavia
+    # category. Write only the newly created category ID; protect all others.
     placed=False
     if anchor is not None:
         anchor_id=int(anchor["id"])
@@ -471,7 +481,7 @@ async def create_shared(g,client,W,actor,selected_roles):
             await g._state.http.bulk_channel_update(g.id,[{"id":category.id,"position":pos}],reason="Position only the new Shared Systems category")
             fresh=await verify()
         placed=[int(c["id"]) for c in cats(fresh)]==desired
-    print("SHARED SYSTEMS COMPLETE",category.id,"five channels verified; above staff",placed,"original server preserved",flush=True)
+    print("SHARED SYSTEMS COMPLETE",category.id,"five channels verified; between kingdoms",placed,"original server preserved",flush=True)
     return category.id,placed,len(selected_ids)
 
 async def register(client,W):
@@ -544,7 +554,7 @@ async def register(client,W):
             try:
                 cid,placed,readers=await create_shared(i.guild,client,W,i.user.id,(member_role,second_member_role))
                 access=f"{readers} selected member role(s) have read-only access." if readers else "Staff-only until member access is configured."
-                where="Positioned above Staff." if placed else "Created; review placement in the sidebar."
+                where="Positioned between Erriad and Noctavia." if placed else "Created; review placement in the sidebar."
                 await i.followup.send(f"Shared Systems created: <#{cid}> with two forums and three text channels. {where} {access} All existing server resources preserved.",ephemeral=True)
             except Exception as e:
                 print("SHARED SYSTEMS STOPPED",type(e).__name__,str(e),flush=True)
