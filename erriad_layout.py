@@ -1360,6 +1360,421 @@ async def noctavia_rp_reorganize(g,client,W,actor):
         "discover",discover.id,"rosters",rosters.id,"npc",npc.id,flush=True)
     return discover.id,rosters.id,npc.id,len(forums),moved,skipped
 
+
+# A separate, explicitly staff-authorized finish pass. No general channel
+# deletion capability: only exact setup-only source rooms with verified scene
+# replacements can be retired. Original Erriad and unregistered channels
+# remain outside the write set.
+RP_FINISH_REASON="Staff-requested Noctavia forum completion and verified setup-only channel retirement"
+
+async def noctavia_finish_rp(g,client,W,actor):
+    if g.id!=P.DESTINATION or not await W.A.may_import(g,actor):
+        raise P.ProtectedResource("authorized Equinox staff only")
+    if "COMMUNITY" not in g.features:raise P.ProtectedResource("forum creation requires Community")
+    raw=await g._state.http.get_all_guild_channels(g.id)
+    base=W.A.snapshot_channels(raw,await g.fetch_roles())
+    registry,data=await signed_noctavia(g,client,W,raw)
+    if not registry.complete:raise P.ProtectedResource("Noctavia import incomplete")
+    ids=data["channel_ids"]
+    live={int(row["id"]):row for row in raw}
+    cats={rid for rid,rec in registry.owned.items() if rec=={"kind":"category","parent":None} and rid in live and live[rid].get("type")==4}
+    rp_cats=[rid for rid in cats if category_key(live[rid]["name"])=="Crownlands"]
+    if len(rp_cats)!=1:raise P.ProtectedResource("Noctavia Kingdom RP category not uniquely verified")
+    rp_parent=rp_cats[0]
+    legacy_cats=[rid for rid in cats if normalized(live[rid]["name"])==normalized(RP_LEGACY_NAME)]
+    if len(legacy_cats)>1:raise P.ProtectedResource("ambiguous Noctavia legacy category")
+    legacy_id=legacy_cats[0] if legacy_cats else None
+    locs={key:(slug,title,label) for slug,title,parts in RP_GROUPS for key,label in parts}
+    sources={};unavailable=[];already=[]
+    for key in locs:
+        rid=ids.get(key);rec=registry.owned.get(rid);row=live.get(rid)
+        if rec and rec.get("kind")=="thread":
+            already.append(key);continue
+        if not row or row.get("type")!=0 or not rec or rec.get("kind")!="channel" or rid in registry.protected or int(row.get("parent_id") or 0) not in cats:
+            unavailable.append(key);continue
+        sources[key]=row
+    moving={int(c["id"]) for c in sources.values()}
+    # The legacy category is separately checked; it is retired only if truly
+    # empty and has no signed children left.
+    changed_ids=moving|({legacy_id} if legacy_id else set())
+    protected=W.protected_only(base,changed_ids)
+    expected={str(rid):dict(base["channels"][str(rid)]) for rid in changed_ids}
+    async def refresh():
+        nonlocal live
+        fresh=await g._state.http.get_all_guild_channels(g.id)
+        after=W.A.snapshot_channels(fresh,await g.fetch_roles())
+        P.verify_protected(protected,after)
+        for rid in changed_ids:
+            if after["channels"].get(str(rid))!=expected.get(str(rid)):
+                raise P.ProtectedResource("planned source changed concurrently: "+str(rid))
+        live={int(c["id"]):c for c in fresh}
+    async def exact_channel(cid,cls,kind):
+        obj=await client.fetch_channel(cid)
+        rec=registry.owned.get(cid)
+        if not isinstance(obj,cls) or obj.guild.id!=g.id or not rec or rec.get("kind")!=kind or cid in registry.protected:
+            raise P.ProtectedResource("Noctavia owned channel identity differs: "+str(cid))
+        if kind in ("forum","channel"):
+            parent=obj.category_id
+            if parent not in cats:raise P.ProtectedResource("channel is outside authenticated Noctavia categories")
+            if rec.get("parent")!=parent:
+                registry.authorize(g.id,"edit",rid=cid,kind=kind,parent=parent)
+                registry.owned[cid]={"kind":kind,"parent":parent}
+                await condense_receipt(g,client,W,registry,data)
+        return obj
+    async def exact_thread(tid,forum_id):
+        t=await client.fetch_channel(tid)
+        if not isinstance(t,discord.Thread) or t.guild.id!=g.id or t.parent_id!=forum_id or registry.owned.get(tid)!={"kind":"thread","parent":forum_id} or tid in registry.protected:
+            raise P.ProtectedResource("location post identity differs: "+str(tid))
+        m=await t.fetch_message(t.id)
+        if m.author.id!=client.user.id or m.channel.id!=t.id or not m.embeds:
+            raise P.ProtectedResource("location post is not an authenticated bot reference")
+        return t,m
+    def fingerprint(row):
+        return (tuple(acl_fingerprint(row.get("permission_overwrites",[]))),bool(row.get("nsfw",False)))
+    # Reuse the original nine forum resources, and any already-created
+    # permission-specific forum. Do not adopt an unregistered title.
+    forum_cache={};replacement={};created_forums=0;created_posts=0;skips=[]
+    async def load_forum(fid):
+        if fid in forum_cache:return forum_cache[fid]
+        f=await exact_channel(fid,discord.ForumChannel,"forum")
+        ts={}
+        for t in await g.active_threads():
+            if t.parent_id==fid:ts[t.id]=t
+        async for t in f.archived_threads(limit=None):
+            if t.parent_id!=fid:raise P.ProtectedResource("foreign archived thread")
+            ts[t.id]=t
+        by={}
+        for t in ts.values():by.setdefault(post_title_key(t.name),[]).append(t)
+        forum_cache[fid]=(f,by)
+        return f,by
+    for slug,title,parts in RP_GROUPS:
+        forum_keys=[name for name,value in ids.items() if name=="rp-forum-"+slug or name.startswith("rp-forum-"+slug+"--")]
+        for fkey in forum_keys:
+            fid=ids[fkey]
+            if not live.get(fid) or live[fid].get("type")!=15:continue
+            f,by=await load_forum(fid)
+            for key,label in parts:
+                if key not in sources:continue
+                candidates=by.get(post_title_key(label),[])
+                if len(candidates)>1:raise P.ProtectedResource("duplicate location posts: "+label)
+                if not candidates:continue
+                t,_=await exact_thread(candidates[0].id,fid)
+                if key in replacement and replacement[key][1].id!=t.id:
+                    raise P.ProtectedResource("location has multiple replacement posts: "+label)
+                if fingerprint(live[fid])!=fingerprint(sources[key]):
+                    skips.append(label+" (replacement access differs)");continue
+                replacement[key]=(f,t)
+        # Retain exact access-equivalent partitions. A private house cannot
+        # become a public post simply because other houses share a forum.
+        outstanding=[(key,label,sources[key]) for key,label in parts if key in sources and key not in replacement and not any(x.startswith(label+" (") for x in skips)]
+        partitions={}
+        for key,label,row in outstanding:partitions.setdefault(fingerprint(row),[]).append((key,label,row))
+        for fp,group in partitions.items():
+            # Reuse an existing forum for this group if its ACL matches.
+            existing=[]
+            for fkey in forum_keys:
+                fid=ids[fkey]
+                if fid in live and live[fid].get("type")==15 and fingerprint(live[fid])==fp:existing.append(fid)
+            if len(existing)>1:raise P.ProtectedResource("multiple same-access forum partitions: "+title)
+            if existing:
+                f,by=await load_forum(existing[0])
+            else:
+                first=group[0][0]
+                primary=("rp-forum-"+slug not in ids and (first==parts[0][0] or len(partitions)==1))
+                fkey="rp-forum-"+slug if primary else "rp-forum-"+slug+"--"+first
+                # Names describe the content, not the permission bits.
+                display_slug=slug if primary and (len(group)>1 or len(parts)==1) else (first if len(group)==1 else slug+"-"+first)
+                name="✦・"+W.v2.small(display_slug)
+                if fkey in ids:raise P.ProtectedResource("registered partition exists but differs: "+display_slug)
+                if any(int(row.get("parent_id") or 0)==rp_parent and normalized(row["name"])==normalized(name) for row in live.values()):
+                    raise P.ProtectedResource("unregistered forum name collision: "+display_slug)
+                parent=await exact_channel(rp_parent,discord.CategoryChannel,"category")
+                await refresh()
+                registry.authorize(g.id,"create",kind="forum",parent=rp_parent)
+                group_title=title if len(group)==len(parts) else " / ".join(label for _,label,_ in group)
+                tags=rp_scene_tags(raw,registry)
+                for label in ("Open Scene","Closed Scene","Completed","NPC Scene"):
+                    if label not in tags:tags.append(label)
+                f=await g.create_forum(name=name,category=parent,
+                    topic=(group_title+" · Open a roleplay scene post, choose its status and respect character agency.")[:1024],
+                    overwrites=await resolve_overwrites(g,group[0][2].get("permission_overwrites",[])),
+                    nsfw=bool(group[0][2].get("nsfw",False)),default_layout=discord.ForumLayoutType.list_view,
+                    available_tags=[discord.ForumTag(name=t) for t in tags[:10]],reason=RP_FINISH_REASON)
+                if f.guild.id!=g.id or f.category_id!=rp_parent:raise P.ProtectedResource("created forum parent differs")
+                registry.record_created(g.id,f.id,"forum",rp_parent);ids[fkey]=f.id
+                await condense_receipt(g,client,W,registry,data);await refresh()
+                if fingerprint(live[f.id])!=fp:raise P.ProtectedResource("new forum permission verification failed")
+                created_forums+=1;forum_keys.append(fkey)
+                f,by=await load_forum(f.id)
+                print("NOCTAVIA RP FINISH FORUM",f.id,group_title,flush=True)
+            for key,label,row in group:
+                if by.get(post_title_key(label)):raise P.ProtectedResource("unexpected existing location post: "+label)
+                topic=(row.get("topic") or "").strip()
+                if not topic:topic=next((v[key] for v in W.A.locations.LOCATIONS.values() if key in v),"A location in Noctavia.")
+                body=topic+f"\n\n**Writing here**\nCreate a new forum post for your scene. Include its specific location, participants, scene status, and any boundaries. Do not dictate other players' actions.\n\n**Original location & existing scene history**\n<#{row['id']}>"
+                registry.authorize(g.id,"create",kind="thread",parent=f.id)
+                tag=next((tag for tag in f.available_tags if tag.name=="Location Guide"),None)
+                kwargs={"applied_tags":[tag]} if tag else {}
+                result=await f.create_thread(name=label,embed=W.guide_embed("❦  "+label,body),
+                    allowed_mentions=discord.AllowedMentions.none(),reason=RP_FINISH_REASON,auto_archive_duration=10080,**kwargs)
+                t=result.thread
+                if t.guild.id!=g.id or t.parent_id!=f.id or result.message.author.id!=client.user.id:
+                    raise P.ProtectedResource("replacement post creation differs")
+                registry.record_created(g.id,t.id,"thread",f.id)
+                ids["rp-location-"+key]=t.id
+                await condense_receipt(g,client,W,registry,data)
+                by[post_title_key(label)]=[t]
+                replacement[key]=(f,t);created_posts+=1
+                print("NOCTAVIA RP FINISH POST",key,t.id,flush=True)
+    # Check all original channel history and threads. Only a channel with
+    # zero messages or one exact signed setup guide is eligible. All others
+    # retain their full original history and ACL.
+    async def setup_only(ch,key):
+        if any(t.parent_id==ch.id for t in await g.active_threads()):return None,"active threads"
+        try:
+            for private in (False,True):
+                async for t in ch.archived_threads(limit=1,private=private):
+                    return None,"archived threads"
+            setup=[]
+            async for m in ch.history(limit=None):
+                if (m.author.id!=client.user.id or registry.owned.get(m.id)!={"kind":"message","parent":ch.id}
+                    or m.content.strip() or m.attachments or m.components or len(m.embeds)!=1):
+                    return None,"writing or non-setup messages"
+                e=m.embeds[0]
+                if (e.footer.text!="In Tenebris, Aeternitas · Location Guide" or len(e.fields)!=1 or e.fields[0].name!="Related lore"
+                    or e.image.url or e.thumbnail.url or (e.description or "")!=W.DIV+"\n\n"+(ch.topic or "")+"\n\nWrite directly here, or open a thread for a separate scene. Respect character agency and server rules."):
+                    return None,"modified or nonstandard setup material"
+                setup.append(m)
+                if len(setup)>1:return None,"multiple setup messages"
+            children={rid for rid,rec in registry.owned.items() if rec.get("parent")==ch.id}
+            if children!={m.id for m in setup}:return None,"unverified registered child history"
+            return setup,None
+        except (discord.HTTPException,discord.Forbidden):
+            return None,"history could not be completely inspected"
+    # Build the actual deletion candidates only after verifying a replacement
+    # with identical ACLs and the complete exact source setup.
+    candidates={};keep={}
+    for key,(f,t) in replacement.items():
+        row=sources[key];rid=int(row["id"])
+        ch=await exact_channel(rid,discord.TextChannel,"channel")
+        if fingerprint(live[f.id])!=fingerprint(row):
+            keep[key]="different access";continue
+        _,starter=await exact_thread(t.id,f.id)
+        if not any((row.get("topic") or "").strip() in (e.description or "") for e in starter.embeds):
+            keep[key]="replacement is missing original location description";continue
+        setup,reason=await setup_only(ch,key)
+        if setup is None:
+            keep[key]=reason;continue
+        # Preserve the original setup guide's exact related-lore field in
+        # the replacement. Do not carry obsolete writing instructions over.
+        if setup:
+            lore=setup[0].embeds[0].fields[0]
+            e=starter.embeds[0].copy()
+            if not any(field.name==lore.name and field.value==lore.value for field in e.fields):
+                e.add_field(name=lore.name,value=lore.value,inline=lore.inline)
+                if len(e)>6000:keep[key]="replacement embed limit";continue
+                registry.authorize(g.id,"edit",rid=t.id,kind="thread",parent=f.id)
+                await starter.edit(embeds=[e,*[old.copy() for old in starter.embeds[1:]]],allowed_mentions=discord.AllowedMentions.none())
+                back=await t.fetch_message(t.id)
+                if not any(field.name==lore.name and field.value==lore.value for em in back.embeds for field in em.fields):
+                    raise P.ProtectedResource("replacement related-lore readback failed: "+key)
+        candidates[rid]=(key,ch,f,t,[m.id for m in setup])
+    print("NOCTAVIA RP FINISH CANDIDATES",len(candidates),"keep",keep,"skipped",skips,flush=True)
+    # Update only the expansion's own published bot messages and forum
+    # starters. The source channels and control receipts are excluded.
+    # Replacing a mention with the exact same-access thread avoids stale
+    # Royal Library, bestiary and location links.
+    replacements={rid:row[3].id for rid,row in candidates.items()}
+    def replace_text(value):
+        if not value:return value
+        for old,new in replacements.items():
+            value=value.replace(f"<#{old}>",f"<#{new}>")
+            value=value.replace(f"https://discord.com/channels/{g.id}/{old}",f"https://discord.com/channels/{g.id}/{new}") if f"https://discord.com/channels/{g.id}/{old}/" not in value else value
+        return value
+    def mentions_old(value):
+        return bool(value and any(f"<#{old}>" in value or f"https://discord.com/channels/{g.id}/{old}" in value for old in replacements))
+    edits=0
+    if replacements:
+        channel_cache={}
+        for rid,rec in list(registry.owned.items()):
+            if rec["kind"] not in ("message","thread"):continue
+            parent=rec["parent"] if rec["kind"]=="message" else rid
+            if parent in moving or parent==data["control"]:continue
+            # Resolve only this signed resource's channel/thread. Skip old
+            # absent metadata records, but never edit another author's post.
+            try:
+                obj=channel_cache.get(parent)
+                if obj is None:
+                    obj=await client.fetch_channel(parent)
+                    channel_cache[parent]=obj
+                if obj.guild.id!=g.id or not isinstance(obj,(discord.TextChannel,discord.Thread)):
+                    raise P.ProtectedResource("registered reference parent differs")
+                m=await obj.fetch_message(rid)
+            except discord.NotFound:continue
+            if m.author.id!=client.user.id or m.channel.id!=parent:continue
+            content=m.content;new_content=replace_text(content);new_embeds=[];modified=new_content!=content
+            for old_embed in m.embeds:
+                e=old_embed.copy()
+                desc=e.description
+                # Remove the legacy section for a source being retired
+                # rather than turning it into a self-link.
+                if rec["kind"]=="thread":
+                    for old,new in replacements.items():
+                        if new==rid and desc:
+                            desc=desc.replace(f"\n\n**Original location & existing scene history**\n<#{old}>","")
+                new_desc=replace_text(desc)
+                if new_desc!=e.description:e.description=new_desc;modified=True
+                if e.title:
+                    title=replace_text(e.title)
+                    if title!=e.title:e.title=title;modified=True
+                for n,field in enumerate(e.fields):
+                    val=replace_text(field.value);name=replace_text(field.name)
+                    if val!=field.value or name!=field.name:
+                        e.set_field_at(n,name=name,value=val,inline=field.inline);modified=True
+                new_embeds.append(e)
+            if not modified:
+                if mentions_old(content) or any(mentions_old(e.description) or any(mentions_old(f.value) for f in e.fields) for e in m.embeds):
+                    raise P.ProtectedResource("a bot reference has a message-specific legacy link; preserve old rooms")
+                continue
+            # Exact source/origin checks are above; only bot-owned content
+            # is changed. Attachments, components and writer posts untouched.
+            registry.authorize(g.id,"edit",rid=rid,kind=rec["kind"],parent=rec["parent"])
+            kwargs={"allowed_mentions":discord.AllowedMentions.none()}
+            if new_content!=content:kwargs["content"]=new_content
+            if any(a.to_dict()!=b.to_dict() for a,b in zip(new_embeds,m.embeds)):kwargs["embeds"]=new_embeds
+            await m.edit(**kwargs)
+            back=await obj.fetch_message(rid)
+            if mentions_old(back.content) or any(mentions_old(e.description) or any(mentions_old(f.value) for f in e.fields) for e in back.embeds):
+                raise P.ProtectedResource("legacy reference rewrite did not verify")
+            edits+=1
+    # Delete only those exact rooms whose contents remain setup-only and
+    # whose corresponding forum posts and permissions are verified. A
+    # fresh history check immediately before each deletion prevents removing
+    # a scene written during the preceding reference migration.
+    deleted=0;archived=0
+    for rid,(key,ch,f,t,setup_ids) in candidates.items():
+        await refresh()
+        if fingerprint(live[f.id])!=fingerprint(live[rid]):keep[key]="permission change before retirement";continue
+        _,starter=await exact_thread(t.id,f.id)
+        check,reason=await setup_only(ch,key)
+        if check is None or [m.id for m in check]!=setup_ids:
+            keep[key]=reason or "setup changed before retirement";continue
+        if rid in registry.protected or registry.owned.get(rid)!={"kind":"channel","parent":ch.category_id}:
+            raise P.ProtectedResource("retirement target is not exact owned location")
+        if check:
+            lore=check[0].embeds[0].fields[0]
+            if not any(field.name==lore.name and field.value==lore.value for e in starter.embeds for field in e.fields):
+                keep[key]="original lore field not preserved";continue
+        if not any((ch.topic or "").strip() in (e.description or "") for e in starter.embeds):
+            keep[key]="original location topic not preserved";continue
+        # Deliberate narrow exception to the no-delete expansion policy.
+        # Only the author-requested, inspected setup-only location is removed.
+        await ch.delete(reason=RP_FINISH_REASON)
+        del expected[str(rid)]
+        await refresh()
+        for mid in setup_ids:del registry.owned[mid]
+        del registry.owned[rid]
+        ids[key]=t.id
+        ids["rp-location-"+key]=t.id
+        await condense_receipt(g,client,W,registry,data)
+        deleted+=1
+        print("NOCTAVIA RP OLD SETUP CHANNEL RETIRED",key,rid,"replacement",t.id,flush=True)
+    # Unconverted/private conflicting locations are untouched. Converted
+    # channels with writer content are moved in place to the existing
+    # Legacy RP category, preserving every message and original permission.
+    for key,reason in keep.items():
+        if key not in replacement or not legacy_id:continue
+        f,t=replacement[key]
+        rid=int(sources[key]["id"])
+        if rid not in live:continue
+        if fingerprint(live[f.id])!=fingerprint(live[rid]):continue
+        ch=await exact_channel(rid,discord.TextChannel,"channel")
+        # A writer may have begun a scene after the first audit. Make sure
+        # the preserved history is still reachable from its new guide.
+        _,starter=await exact_thread(t.id,f.id)
+        old_link=f"<#{rid}>"
+        if not any(old_link in (e.description or "") for e in starter.embeds):
+            e=starter.embeds[0].copy()
+            e.description=(e.description or "")+"\n\n**Original location & existing scene history**\n"+old_link
+            if len(e.description)>4096:raise P.ProtectedResource("preserved history link exceeds embed limit")
+            registry.authorize(g.id,"edit",rid=t.id,kind="thread",parent=f.id)
+            await starter.edit(embeds=[e,*[old.copy() for old in starter.embeds[1:]]],allowed_mentions=discord.AllowedMentions.none())
+        if int(live[rid].get("parent_id") or 0)==legacy_id:continue
+        registry.authorize(g.id,"edit",rid=rid,kind="channel",parent=legacy_id)
+        await refresh()
+        pos=max((int(row.get("position",0)) for row in live.values() if int(row.get("parent_id") or 0)==legacy_id),default=-1)+1
+        await g._state.http.bulk_channel_update(g.id,[{"id":rid,"parent_id":legacy_id,"position":pos,"lock_permissions":False}],reason=RP_FINISH_REASON)
+        expected[str(rid)]["parent_id"]=str(legacy_id)
+        await refresh()
+        registry.owned[rid]={"kind":"channel","parent":legacy_id}
+        await condense_receipt(g,client,W,registry,data)
+        archived+=1
+        print("NOCTAVIA RP HISTORY PRESERVED",key,rid,reason,flush=True)
+    if legacy_id and not any(int(row.get("parent_id") or 0)==legacy_id for row in live.values()) and not any(rec.get("parent")==legacy_id for rec in registry.owned.values()):
+        legacy=await exact_channel(legacy_id,discord.CategoryChannel,"category")
+        await refresh()
+        if any(int(row.get("parent_id") or 0)==legacy_id for row in live.values()):raise P.ProtectedResource("legacy category received a channel")
+        await legacy.delete(reason=RP_FINISH_REASON)
+        del expected[str(legacy_id)]
+        await refresh()
+        del registry.owned[legacy_id]
+        await condense_receipt(g,client,W,registry,data)
+        print("NOCTAVIA RP EMPTY LEGACY CATEGORY RETIRED",legacy_id,flush=True)
+    # Finish all navigation in the existing directory and roster posts.
+    # Link every signed RP partition, including the separate access rooms.
+    public_forums={}
+    for slug,title,_ in RP_GROUPS:
+        public_forums[slug]=[fid for key,fid in ids.items()
+            if (key=="rp-forum-"+slug or key.startswith("rp-forum-"+slug+"--"))
+            and fid in live and live[fid].get("type")==15 and registry.owned.get(fid,{}).get("kind")=="forum"]
+    discover_id=ids.get("discover-noctavia")
+    if discover_id and discover_id in live:
+        discover=await exact_channel(discover_id,discord.TextChannel,"channel")
+        for mid,rec in list(registry.owned.items()):
+            if rec!={"kind":"message","parent":discover_id}:continue
+            try:m=await discover.fetch_message(mid)
+            except discord.NotFound:continue
+            if m.author.id!=client.user.id or len(m.embeds)!=1 or m.embeds[0].title!="☾  Discover Noctavia":continue
+            e=m.embeds[0].copy();old=e.description or ""
+            desc=old.replace("Existing location histories are preserved; the new location guides link back to them. Private scenes keep their existing permissions.",
+                "Existing roleplay with writing remains preserved in Legacy RP. Superseded setup-only locations use their new forum guides. Private scenes keep their existing permissions.")
+            missing=[f"• <#{fid}>" for _,fids in public_forums.items() for fid in fids if f"<#{fid}>" not in desc]
+            if missing:desc+="\n\n**Additional roleplay forums**\n"+"\n".join(missing)
+            if desc!=old:
+                e.description=desc
+                if len(e.description)>4096:raise P.ProtectedResource("Discover directory text limit")
+                registry.authorize(g.id,"edit",rid=m.id,kind="message",parent=discover_id)
+                await m.edit(embed=e,allowed_mentions=discord.AllowedMentions.none())
+                back=await discover.fetch_message(m.id)
+                if back.embeds[0].description!=desc:raise P.ProtectedResource("Discover forum link readback failed")
+            break
+    roster_id=ids.get("noctavia-rosters")
+    if roster_id and roster_id in live:
+        roster=await exact_channel(roster_id,discord.ForumChannel,"forum")
+        _,by=await load_forum(roster.id)
+        for title,slugs in (("Royal Family & Available Positions",("royal-palace",)),
+            ("Ancient Houses",("ancient-houses","noble-society")),("High Sanctum & Clergy",("high-sanctum",)),("Royal Guard",("royal-guard",))):
+            ts=by.get(post_title_key(title),[])
+            if len(ts)!=1:continue
+            t,m=await exact_thread(ts[0].id,roster.id)
+            if len(m.embeds)!=1:continue
+            e=m.embeds[0].copy();old=e.description or ""
+            desc=old.replace("Private house locations remain in their existing permission-restricted channels.",
+                "House locations retain their individual access restrictions.")
+            missing=[f"<#{fid}>" for slug in slugs for fid in public_forums.get(slug,[]) if f"<#{fid}>" not in desc]
+            if missing:desc+="\n\n**Roleplay locations**\n"+" · ".join(missing)
+            if desc!=old:
+                e.description=desc
+                if len(desc)>4096:raise P.ProtectedResource("roster directory text limit")
+                registry.authorize(g.id,"edit",rid=t.id,kind="thread",parent=roster.id)
+                await m.edit(embed=e,allowed_mentions=discord.AllowedMentions.none())
+                back=await t.fetch_message(t.id)
+                if back.embeds[0].description!=desc:raise P.ProtectedResource("roster link readback failed")
+    await refresh()
+    print("NOCTAVIA RP FINISH COMPLETE","new forums",created_forums,"new posts",created_posts,"deleted setup rooms",deleted,
+        "archived histories",archived,"reference edits",edits,"kept",keep,"skipped",skips,"already",len(already),"unavailable",unavailable,flush=True)
+    return created_forums,created_posts,deleted,archived,edits,keep,skips,unavailable
+
 async def register(client,W):
     target=discord.Object(id=P.DESTINATION)
     @app_commands.command(name="erriad-layout-preview",description="Preview Lana's new additive Erriad categories without changing existing channels")
@@ -1508,6 +1923,23 @@ async def register(client,W):
             except Exception as e:
                 print("NOCTAVIA RP REORGANIZE STOPPED",type(e).__name__,str(e),flush=True)
                 await i.followup.send("Noctavia reorganization paused: "+str(e)+". No deletions. Existing history remains intact; review the new channels before retrying.",ephemeral=True)
+    @app_commands.command(name="noctavia-rp-finish",description="Finish private-access forum grouping and remove only verified setup-only original Noctavia RP channels")
+    @app_commands.default_permissions(manage_messages=True)
+    async def rp_finish_command(i:discord.Interaction):
+        if i.guild_id!=P.DESTINATION or i.guild is None:return await i.response.send_message("Wrong server.",ephemeral=True)
+        await i.response.defer(ephemeral=True,thinking=True)
+        if W.LOCK.locked():return await i.followup.send("Another operation is running; retry afterward.",ephemeral=True)
+        async with W.LOCK:
+            try:
+                forums,posts,deleted,archived,edits,kept,skips,unavailable=await noctavia_finish_rp(i.guild,client,W,i.user.id)
+                detail=f"**Noctavia cleanup complete.**\n{forums} additional permission-matched forums, {posts} location posts, {deleted} old setup-only rooms removed, {edits} bot reference messages updated, {archived} channels with history moved intact to Legacy RP. No player writing deleted. Erriad unchanged."
+                if kept:detail+="\nPreserved because history or verification requires it: "+", ".join(kept)+"."
+                if skips or unavailable:detail+="\nNeeds manual review: "+", ".join(skips+unavailable)+"."
+                await i.followup.send(detail[:1950],ephemeral=True)
+            except Exception as e:
+                print("NOCTAVIA RP FINISH STOPPED",type(e).__name__,str(e),flush=True)
+                await i.followup.send("Cleanup paused: "+str(e)+". Only verified setup-only rooms could have been retired before this pause. Existing writing and protected channels were not intentionally removed; review before retrying.",ephemeral=True)
+    client.tree.add_command(rp_finish_command,guild=target)
     client.tree.add_command(rp_forums_command,guild=target)
     client.tree.add_command(clutter_command,guild=target)
     client.tree.add_command(species_command,guild=target)
