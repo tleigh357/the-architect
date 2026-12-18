@@ -787,12 +787,37 @@ async def create_species_guide(g,client,W,actor):
     existing_id=ids.get(SPECIES_KEY)
     collisions=[c for c in raw if int(c.get("parent_id") or 0)==field_id and normalized(c["name"])==normalized(name)]
     if existing_id:
-        fid,_=owned_channel(SPECIES_KEY,"forum",15)
-        if len(collisions)!=1 or int(collisions[0]["id"])!=fid:
-            raise P.ProtectedResource("existing species forum identity differs")
-        forum=await client.fetch_channel(fid)
-        if not isinstance(forum,discord.ForumChannel) or forum.guild.id!=g.id or forum.category_id!=field_id:
-            raise P.ProtectedResource("existing species forum parent differs")
+        # The staff can move or rename an already-created forum. Use its
+        # authenticated snowflake and direct REST lookup, not its old name or
+        # a potentially stale guild-wide inventory. Never adopt a lookalike.
+        fid=int(existing_id)
+        record=registry.owned.get(fid)
+        if not record or record.get("kind")!="forum" or fid in registry.protected:
+            raise P.ProtectedResource("species ID is not an authenticated expansion-owned forum")
+        row=live.get(fid)
+        try:
+            forum=await client.fetch_channel(fid)
+        except discord.NotFound:
+            raise P.ProtectedResource("the registered species forum no longer exists; no replacement created")
+        if not isinstance(forum,discord.ForumChannel) or forum.guild.id!=g.id:
+            raise P.ProtectedResource("registered species ID is not a forum in Equinox")
+        actual_parent=forum.category_id
+        parent_record=registry.owned.get(actual_parent)
+        print("NOCTAVIA SPECIES FORUM LOOKUP",fid,"recorded parent",record.get("parent"),"actual parent",actual_parent,
+              "raw type",row.get("type") if row else "not listed","raw parent",row.get("parent_id") if row else "not listed",flush=True)
+        if parent_record!={"kind":"category","parent":None} or actual_parent in registry.protected:
+            raise P.ProtectedResource("species forum was moved outside the authenticated Noctavia categories; move it back before retrying")
+        actual_category=await client.fetch_channel(actual_parent)
+        if not isinstance(actual_category,discord.CategoryChannel) or actual_category.guild.id!=g.id:
+            raise P.ProtectedResource("species forum category identity differs")
+        if row and (int(row["type"])!=15 or int(row.get("parent_id") or 0)!=actual_parent):
+            raise P.ProtectedResource("species forum inventory changed during verification; retry after moves finish")
+        if record.get("parent")!=actual_parent:
+            registry.authorize(g.id,"edit",rid=fid,kind="forum",parent=actual_parent)
+            registry.owned[fid]={"kind":"forum","parent":actual_parent}
+            # Record a verified staff move without moving or changing the forum.
+            await condense_receipt(g,client,W,registry,data)
+            print("NOCTAVIA SPECIES REGISTERED PARENT RECONCILED",fid,actual_parent,flush=True)
     else:
         if collisions:raise P.ProtectedResource("unregistered species forum already exists; inspect before retrying")
         registry.authorize(g.id,"create",kind="forum",parent=field_id)
