@@ -17,6 +17,7 @@ modules={"discord":stub,"discord.app_commands":stub.app_commands,
     "royal_registry":MagicMock(),"redesign_noctavia":MagicMock()}
 with patch.dict(sys.modules,modules):
     W=importlib.import_module("erriad_writer")
+    F=importlib.import_module("erriad_forms")
 
 class AdapterTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -73,6 +74,31 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.g._state=types.SimpleNamespace(http=http)
         with self.assertRaises(P.ProtectedResource):await self.w.finalize_category_order()
         http.bulk_channel_update.assert_not_awaited()
+    def test_form_retirements_are_narrow_and_explicit(self):
+        self.assertEqual(F.known_retirements(),{
+            "field-observations":"bestiary-field-guide",
+            "organization-proposals":"guilds-and-organizations",
+            "chronicle-submissions":"chronicles",
+            "character-guide":"character-dossiers",
+            "character-applications":"character-dossiers"})
+        self.assertNotIn("staff-desk",F.known_retirements())
+        self.assertNotIn("expansion-control",F.known_retirements())
+    def test_form_rejects_protected_and_partial_targets(self):
+        with self.assertRaises(P.ProtectedResource):
+            F.verify_owned(self.w.r,{"channel_ids":{"field-observations":10}},"field-observations","channel")
+        self.w.r.record_created(P.DESTINATION,100,"category")
+        self.w.r.record_created(P.DESTINATION,101,"channel",100)
+        data={"channel_ids":{"field-observations":101}}
+        with self.assertRaises(P.ProtectedResource):
+            F.verify_owned(self.w.r,data,"field-observations","channel")
+        self.w.r.complete=True
+        self.assertEqual(F.verify_owned(self.w.r,data,"field-observations","channel"),101)
+        with self.assertRaises(P.ProtectedResource):
+            F.verify_owned(self.w.r,data,"field-observations","forum")
+    def test_replace_only_explicit_retired_links(self):
+        self.assertEqual(F.replace_links("Go <#100> or <#400>",{100:200}),"Go <#200> or <#400>")
+        self.assertEqual(F.replace_links("https://discord.com/channels/"+str(P.DESTINATION)+"/100",{100:200}),
+                         "https://discord.com/channels/"+str(P.DESTINATION)+"/200")
     async def test_create_in_existing_category_refused(self):
         old=types.SimpleNamespace(id=10)
         with self.assertRaises(P.ProtectedResource):
