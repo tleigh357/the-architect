@@ -89,7 +89,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(P.ProtectedResource):L.placement_payload(plan,[10,101,102,103],raw)
         with self.assertRaises(P.ProtectedResource):L.block_order(raw,{90,91})
     def test_field_guide_uses_fantasy_not_open_world_permissions(self):
-        cat=L.source_for([{"name":"Fantasy | INHABITANTS","id":"1"},{"name":"Open World | LORE & INHABITANTS","id":"2"}],"inhabitants")
+        cat=L.source_for([{"name":"Fantasy | ɪɴʜᴀʙɪᴛᴀɴᴛꜱ","id":"1"},{"name":"Open World | LORE & INHABITANTS","id":"2"}],"inhabitants")
         self.assertEqual(cat["id"],"1")
     async def test_create_in_existing_category_refused(self):
         old=types.SimpleNamespace(id=10)

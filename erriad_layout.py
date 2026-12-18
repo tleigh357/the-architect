@@ -24,8 +24,9 @@ LAYOUT=(
         "sevencross","brightwater","gulf-of-fate","mount-olive","twilight-wilds","eryndel","wysteria",
         "nola-river","orchards-and-gardens","farmlands","sealed-seven-road","lost-isle"))+(("npc-encounters","text"),)),
 )
+SMALL_REVERSE=str.maketrans("ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘQʀꜱᴛᴜᴠᴡxʏᴢ","abcdefghijklmnopqrstuvwxyz")
 def normalized(s):
-    return " ".join(unicodedata.normalize("NFKC",s).casefold().split())
+    return " ".join(unicodedata.normalize("NFKC",s).translate(SMALL_REVERSE).casefold().split())
 def cats(raw):
     return sorted((x for x in raw if x.get("type")==4),key=lambda x:(int(x.get("position",0)),int(x["id"])))
 def block_order(raw,noctavia_ids):
@@ -54,7 +55,7 @@ async def signed_noctavia(g,client,W,raw):
 def source_for(old_categories,suffix):
     found=[c for c in old_categories if normalized(c["name"]).endswith(suffix)
            and (suffix=="kingdom rp" or "fantasy" in normalized(c["name"]))]
-    if len(found)!=1:raise P.ProtectedResource("legacy permission source missing or ambiguous: "+suffix)
+    if len(found)!=1:raise P.ProtectedResource("legacy permission source missing or ambiguous: "+suffix+"; existing category names: "+repr([c["name"] for c in old_categories]))
     return found[0]
 
 async def preview(g,client,W):
