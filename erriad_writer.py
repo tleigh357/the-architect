@@ -673,7 +673,11 @@ async def register(client):
                 await i.followup.send("Edit refused. Only registered expansion roles are editable.",ephemeral=True)
 
     for command in (preview_command,import_command,edit_location,edit_lore,royal_slot,edit_category,edit_role):client.tree.add_command(command,guild=TARGET)
+    import sys
+    import erriad_layout
+    await erriad_layout.register(client,sys.modules[__name__])
     await client.tree.sync(guild=TARGET)
     print("ERRIAD OWNER AND DESIGNATED MODERATOR COMMANDS READY; no automatic import",flush=True)
+
 
 

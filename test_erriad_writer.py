@@ -17,6 +17,7 @@ modules={"discord":stub,"discord.app_commands":stub.app_commands,
     "royal_registry":MagicMock(),"redesign_noctavia":MagicMock()}
 with patch.dict(sys.modules,modules):
     W=importlib.import_module("erriad_writer")
+    L=importlib.import_module("erriad_layout")
 
 class AdapterTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -73,6 +74,23 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.g._state=types.SimpleNamespace(http=http)
         with self.assertRaises(P.ProtectedResource):await self.w.finalize_category_order()
         http.bulk_channel_update.assert_not_awaited()
+    def test_erriad_layout_exact_structure_and_types(self):
+        self.assertEqual([c[0] for c in L.LAYOUT],["Hidden Library","Field Guide","Nyscoria Crown","Kingdom RP"])
+        self.assertEqual(sum(len(c[2]) for c in L.LAYOUT),29)
+        self.assertEqual(sum(kind=="forum" for c in L.LAYOUT for _,kind in c[2]),26)
+        self.assertEqual([key for c in L.LAYOUT for key,kind in c[2] if kind=="text"],["kingdom-overview","atlas-of-erriad","npc-encounters"])
+    def test_insert_only_new_categories(self):
+        raw=[{"id":str(n),"type":4,"position":i} for i,n in enumerate([10,11,90,91,100,101,102,103])]
+        order,index=L.block_order(raw[:4],{90,91})
+        plan={"existing_order":order,"insert_at":index,"noctavia_categories":[90,91],"categories":[{}, {}, {}, {}]}
+        payload,desired=L.placement_payload(plan,[100,101,102,103],raw)
+        self.assertEqual(desired,[10,11,100,101,102,103,90,91])
+        self.assertEqual([x["id"] for x in payload],[100,101,102,103])
+        with self.assertRaises(P.ProtectedResource):L.placement_payload(plan,[10,101,102,103],raw)
+        with self.assertRaises(P.ProtectedResource):L.block_order(raw,{90,91})
+    def test_field_guide_uses_fantasy_not_open_world_permissions(self):
+        cat=L.source_for([{"name":"Fantasy | INHABITANTS","id":"1"},{"name":"Open World | LORE & INHABITANTS","id":"2"}],"inhabitants")
+        self.assertEqual(cat["id"],"1")
     async def test_create_in_existing_category_refused(self):
         old=types.SimpleNamespace(id=10)
         with self.assertRaises(P.ProtectedResource):
@@ -141,4 +159,5 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(P.ProtectedResource):W.unpack(changed)
 
 if __name__=="__main__":unittest.main()
+
 
