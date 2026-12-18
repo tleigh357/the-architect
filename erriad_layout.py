@@ -49,21 +49,30 @@ async def signed_noctavia(g,client,W,raw):
             raise P.ProtectedResource("receipt parent mismatch")
         protected=frozenset(int(x) for section in ("channels","roles") for x in data["baseline"][section])
         if protected!=r.protected:raise P.ProtectedResource("signed baseline mismatch")
-        return r
+        return r,data
     raise P.ProtectedResource("Noctavia receipt unavailable")
 
+def source_matches(categories,suffix):
+    return [c for c in categories if normalized(c["name"]).endswith(suffix)
+            and (suffix=="kingdom rp" or "fantasy" in normalized(c["name"]))]
 def source_for(old_categories,suffix):
-    found=[c for c in old_categories if normalized(c["name"]).endswith(suffix)
-           and (suffix=="kingdom rp" or "fantasy" in normalized(c["name"]))]
-    if len(found)!=1:raise P.ProtectedResource("legacy permission source missing or ambiguous: "+suffix+"; existing category names: "+repr([c["name"] for c in old_categories]))
+    found=source_matches(old_categories,suffix)
+    if len(found)!=1:raise P.ProtectedResource("legacy permission source missing or ambiguous: "+suffix)
     return found[0]
+def choose_source(old_categories,original_categories,suffix):
+    current=source_matches(old_categories,suffix)
+    if len(current)>1:raise P.ProtectedResource("ambiguous live permission source: "+suffix)
+    if current:return current[0],"live"
+    return source_for(original_categories,suffix),"signed original snapshot"
 
 async def preview(g,client,W):
     if g.id!=P.DESTINATION:raise P.ProtectedResource("wrong guild")
     raw=await g._state.http.get_all_guild_channels(g.id)
     roles=await g.fetch_roles()
     baseline=W.A.snapshot_channels(raw,roles)
-    r=await signed_noctavia(g,client,W,raw)
+    r,receipt=await signed_noctavia(g,client,W,raw)
+    original_categories=[c for c in receipt["baseline"]["channels"].values() if c.get("type")==4]
+    current_role_ids={r.id for r in roles}
     noctavia_ids={cid for cid,rec in r.owned.items() if rec["kind"]=="category"}
     old_order,insert_at=block_order(raw,noctavia_ids)
     old_categories=[c for c in cats(raw) if int(c["id"]) not in noctavia_ids]
@@ -76,11 +85,13 @@ async def preview(g,client,W):
         # The already-existing Kingdom RP category may intentionally have the
         # exact requested title. Keep it and create a separately owned copy.
         matches=[c for c in old_categories if c["name"].casefold()==name.casefold()]
-        source=source_for(old_categories,suffix)
+        source,origin=choose_source(old_categories,original_categories,suffix)
         if matches and (title!="Kingdom RP" or len(matches)!=1 or matches[0]["id"]!=source["id"]):
             raise P.ProtectedResource("matching new category already exists; never duplicate blindly: "+name)
-        acl=sorted(source.get("permission_overwrites",[]),key=lambda x:(str(x["type"]),str(x["id"])))
-        planned.append({"name":name,"permission_source":{"id":int(source["id"]),"name":source["name"]},
+        prior_acl=source.get("permission_overwrites",[])
+        omitted=[str(x["id"]) for x in prior_acl if int(x["type"])==0 and int(x["id"]) not in current_role_ids]
+        acl=sorted((x for x in prior_acl if str(x["id"]) not in omitted),key=lambda x:(str(x["type"]),str(x["id"])))
+        planned.append({"name":name,"permission_source":{"id":int(source["id"]),"name":source["name"],"origin":origin,"omitted_deleted_role_overwrites":omitted},
                         "overwrites":acl,"channels":[{"name":CHANNEL_PREFIX+key,"type":kind} for key,kind in items]})
     count=len(planned)+sum(len(x["channels"]) for x in planned)
     if len(raw)+count>500:raise P.ProtectedResource("channel limit")
@@ -180,7 +191,7 @@ async def register(client,W):
             if not await W.A.may_import(i.guild,i.user.id):raise P.ProtectedResource("authorized Erriad staff only")
             _,plan=await preview(i.guild,client,W)
             print("ERRIAD LAYOUT PREVIEW",len(plan["categories"]),plan["new_channel_objects"],"no writes",P.digest(plan),flush=True)
-            detail="\n".join(f"• {c['name']} — {len(c['channels'])} channels; permissions from {c['permission_source']['name']}" for c in plan["categories"])
+            detail="\n".join(f"• {c['name']} — {len(c['channels'])} channels; permissions from {c['permission_source']['name']} ({c['permission_source']['origin']})" for c in plan["categories"])
             await i.followup.send("**Create-only preview; nothing changed.**\n"+detail+
                 "\nThe four new categories will sit below existing Erriad and above Noctavia. Originals remain in place; no message transfers. "+
                 "New Twilight Wilds and Brightwater are empty forums; their original RP remains untouched.\nApproval digest: `"+P.digest(plan)+"`\nUse /erriad-layout-create with this digest.",

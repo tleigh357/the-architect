@@ -91,6 +91,11 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
     def test_field_guide_uses_fantasy_not_open_world_permissions(self):
         cat=L.source_for([{"name":"Fantasy | ɪɴʜᴀʙɪᴛᴀɴᴛꜱ","id":"1"},{"name":"Open World | LORE & INHABITANTS","id":"2"}],"inhabitants")
         self.assertEqual(cat["id"],"1")
+    def test_category_source_can_use_signed_original_when_deleted(self):
+        old={"name":"Fantasy ┆ ɪɴʜᴀʙɪᴛᴀɴᴛꜱ","id":"100"}
+        source,origin=L.choose_source([], [old], "inhabitants")
+        self.assertEqual(source,old)
+        self.assertEqual(origin,"signed original snapshot")
     async def test_create_in_existing_category_refused(self):
         old=types.SimpleNamespace(id=10)
         with self.assertRaises(P.ProtectedResource):
