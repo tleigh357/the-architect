@@ -1,5 +1,6 @@
 """Lana's create-only Erriad scaffold. No rename, delete, conversion, or message API writes."""
 import io
+import asyncio
 import base64
 from pathlib import Path
 import hmac
@@ -732,6 +733,53 @@ SPECIES_POSTS=(
      "**Character creation**\nAvailable for play. Infernal magic, immortality, soul contracts and other extraordinary abilities are not automatically granted. Do not alter Erriad's established fiend lore or assume biological mechanics not yet agreed."),
 )
 
+
+async def ensure_species_portrait(g,client,W,registry,data,thread,title,image):
+    """Verify uploaded attachment independently of Discord's embed proxy.
+    Never duplicate an existing portrait, and do not replace staff artwork."""
+    filename="noctavia-"+title.lower().replace(" ","-")+".jpg"
+    def has_art(message):
+        return (message.author.id==client.user.id and message.channel.id==thread.id
+            and any(a.filename==filename and a.size==len(image) for a in message.attachments))
+    starter=await thread.fetch_message(thread.id)
+    if has_art(starter):
+        print("NOCTAVIA SPECIES PORTRAIT VERIFIED",title,"starter attachment",flush=True)
+        return True
+    # Look for an already-published bot portrait in this specific signed
+    # thread. Read metadata only; do not access member-authored content.
+    for record_id,record in list(registry.owned.items()):
+        if record!={"kind":"message","parent":thread.id}:continue
+        try:
+            prior=await thread.fetch_message(record_id)
+        except discord.NotFound:continue
+        if has_art(prior):
+            print("NOCTAVIA SPECIES PORTRAIT VERIFIED",title,"existing reply",flush=True)
+            return True
+    # If receipt persistence was interrupted, avoid a duplicate even when
+    # the bot's recent portrait message was not yet registered.
+    async for prior in thread.history(limit=30):
+        if has_art(prior):
+            print("NOCTAVIA SPECIES PORTRAIT VERIFIED",title,"existing attachment",flush=True)
+            return True
+    # A Discord image attachment renders in its own right; the embed image
+    # proxy may not be populated immediately or at all after Message.edit.
+    # Keep the starter and all its original attachments unchanged.
+    registry.authorize(g.id,"create",kind="message",parent=thread.id)
+    msg=await thread.send(file=discord.File(io.BytesIO(image),filename=filename),
+        allowed_mentions=discord.AllowedMentions.none())
+    if msg.author.id!=client.user.id or msg.channel.id!=thread.id:
+        raise P.ProtectedResource("portrait reply identity differs: "+title)
+    registry.record_created(g.id,msg.id,"message",thread.id)
+    await condense_receipt(g,client,W,registry,data)
+    for delay in (0,0.5,1.5):
+        if delay:await asyncio.sleep(delay)
+        back=await thread.fetch_message(msg.id)
+        if has_art(back):
+            print("NOCTAVIA SPECIES PORTRAIT VERIFIED",title,"new reply",flush=True)
+            return True
+    print("NOCTAVIA SPECIES PORTRAIT PENDING",title,"attachments",[(a.filename,a.size) for a in back.attachments],"expected",filename,len(image),flush=True)
+    return False
+
 async def create_species_guide(g,client,W,actor):
     if g.id!=P.DESTINATION or not await W.A.may_import(g,actor):
         raise P.ProtectedResource("authorized Equinox staff only")
@@ -852,7 +900,7 @@ async def create_species_guide(g,client,W,actor):
         threads[t.id]=t
     by_title={}
     for t in threads.values():by_title.setdefault(post_title_key(t.name),[]).append(t)
-    created=0;illustrated=0
+    created=0;illustrated=0;pending_art=[]
     for title,heading,description in SPECIES_POSTS:
         key=post_title_key(title)
         found=by_title.get(key,[])
@@ -863,20 +911,19 @@ async def create_species_guide(g,client,W,actor):
             if registry.owned.get(t.id)!={"kind":"thread","parent":forum.id}:
                 raise P.ProtectedResource("matching species title not owned by the expansion: "+title)
             starter=await t.fetch_message(t.id)
-            if starter.author.id!=client.user.id or starter.channel.id!=t.id or len(starter.embeds)!=1:
-                raise P.ProtectedResource("species starter differs: "+title)
-            e=starter.embeds[0].copy()
-            if e.title!="❦  "+heading:raise P.ProtectedResource("species starter heading changed: "+title)
-            if title in art and not e.image.url:
-                # Preserve staff-edited prose and attachments; only add art.
-                registry.authorize(g.id,"edit",rid=t.id,kind="thread",parent=forum.id)
-                e.set_image(url="attachment://"+filename)
-                await starter.edit(embed=e,attachments=[*starter.attachments,discord.File(io.BytesIO(art[title]),filename=filename)],allowed_mentions=discord.AllowedMentions.none())
-                back=await t.fetch_message(t.id)
-                if not any(a.filename==filename for a in back.attachments) or not back.embeds[0].image.url:
-                    raise P.ProtectedResource("illustration readback failed: "+title)
-                illustrated+=1
-            elif title not in art:
+            if starter.author.id!=client.user.id or starter.channel.id!=t.id:
+                raise P.ProtectedResource("species starter identity differs: "+title)
+            embeds=[e for e in starter.embeds if e.title=="❦  "+heading]
+            if len(embeds)!=1:raise P.ProtectedResource("species starter heading changed: "+title)
+            e=embeds[0].copy()
+            if title in art:
+                try:
+                    if await ensure_species_portrait(g,client,W,registry,data,t,title,art[title]):illustrated+=1
+                    else:pending_art.append(title)
+                except (discord.Forbidden,discord.HTTPException) as exc:
+                    print("NOCTAVIA SPECIES PORTRAIT PENDING",title,type(exc).__name__,str(exc),flush=True)
+                    pending_art.append(title)
+            else:
                 original="Noctavia is home to peoples of many lineages. These entries document their place in the realm, rather than establish new universal biology or automatic permission to play any species."
                 current="Noctavia is home to peoples of many lineages. All thirteen species and lineage options in this forum are available for character creation without a separate species approval. Ordinary character-sheet review still applies. Illustrations are examples, not mandatory appearances or evidence of universal biological traits."
                 if original in (e.description or ""):
@@ -884,9 +931,9 @@ async def create_species_guide(g,client,W,actor):
                     e.description=e.description.replace(original,current,1).replace(
                         "Check with staff for new species, mixed lineage mechanics, unusual powers, and any detail that would change shared canon. Character approval applies even to documented peoples.",
                         "Only unlisted species, new shared-universe mechanics, and extraordinary or nonstandard abilities require additional lore review. All listed species are available; character-sheet approval is separate.",1)
-                    await starter.edit(embed=e,allowed_mentions=discord.AllowedMentions.none())
+                    await starter.edit(embeds=[e if old.title==e.title else old.copy() for old in starter.embeds],allowed_mentions=discord.AllowedMentions.none())
                     back=await t.fetch_message(t.id)
-                    if current not in (back.embeds[0].description or ""):raise P.ProtectedResource("species availability update not verified")
+                    if not any(current in (item.description or "") for item in back.embeds):raise P.ProtectedResource("species availability update not verified")
             continue
         # Abort if a matching thread appeared concurrently instead of duplicating it.
         if any(post_title_key(t.name)==key for t in forum.threads):
@@ -904,13 +951,15 @@ async def create_species_guide(g,client,W,actor):
             raise P.ProtectedResource("new species post identity differs")
         registry.record_created(g.id,thread.id,"thread",forum.id)
         await condense_receipt(g,client,W,registry,data)
-        if title in art:
-            back=await thread.fetch_message(thread.id)
-            if not any(a.filename==filename for a in back.attachments) or not back.embeds[0].image.url:
-                raise P.ProtectedResource("new species illustration not verified: "+title)
-            illustrated+=1
         created+=1
         print("NOCTAVIA SPECIES POST CREATED",thread.id,title,flush=True)
+        if title in art:
+            try:
+                if await ensure_species_portrait(g,client,W,registry,data,thread,title,art[title]):illustrated+=1
+                else:pending_art.append(title)
+            except (discord.Forbidden,discord.HTTPException) as exc:
+                print("NOCTAVIA SPECIES PORTRAIT PENDING",title,type(exc).__name__,str(exc),flush=True)
+                pending_art.append(title)
     verified=(await thread_inventory(g,[forum]))[forum.id]
     if any(post_title_key(title) not in verified for title,_,_ in SPECIES_POSTS):
         raise P.ProtectedResource("species forum post verification incomplete")
@@ -935,8 +984,8 @@ async def create_species_guide(g,client,W,actor):
     if not any(link in (e.description or "") for e in check.embeds):
         raise P.ProtectedResource("Character Register species link not verified")
     P.verify_protected(baseline,W.A.snapshot_channels(await g._state.http.get_all_guild_channels(g.id),await g.fetch_roles()))
-    print("NOCTAVIA SPECIES GUIDE COMPLETE",forum.id,"posts",len(SPECIES_POSTS),"created",created,"illustrations added",illustrated,"character guide",guide_id,"message",m.id,flush=True)
-    return forum.id,guide_id,created,len(SPECIES_POSTS),illustrated
+    print("NOCTAVIA SPECIES GUIDE COMPLETE",forum.id,"posts",len(SPECIES_POSTS),"created",created,"illustrations verified",illustrated,"pending",pending_art,"character guide",guide_id,"message",m.id,flush=True)
+    return forum.id,guide_id,created,len(SPECIES_POSTS),illustrated,pending_art
 
 
 
@@ -1125,8 +1174,8 @@ async def register(client,W):
         if W.LOCK.locked():return await i.followup.send("Another operation is running; do not retry yet.",ephemeral=True)
         async with W.LOCK:
             try:
-                fid,gid,created,total,illustrated=await create_species_guide(i.guild,client,W,i.user.id)
-                await i.followup.send(f"Species guide verified: <#{fid}> — {total} reference posts ({created} newly created), {illustrated} illustrations added. Linked inside <#{gid}>. Existing server channels and all other messages preserved; All thirteen listed species are available; unconfirmed mechanics still require lore review.",ephemeral=True)
+                fid,gid,created,total,illustrated,pending_art=await create_species_guide(i.guild,client,W,i.user.id)
+                await i.followup.send(f"Species guide verified: <#{fid}> — {total} reference posts ({created} newly created), {illustrated}/13 illustrations verified. Linked inside <#{gid}>. Existing server channels and all other messages preserved; All thirteen listed species are available; unconfirmed mechanics still require lore review." + (" Portraits pending: "+", ".join(pending_art)+". Retry to resume missing art." if pending_art else ""),ephemeral=True)
             except Exception as e:
                 print("NOCTAVIA SPECIES GUIDE STOPPED",type(e).__name__,str(e),flush=True)
                 await i.followup.send("Species guide stopped: "+str(e)+". No deletions performed. Review any new forum before retrying.",ephemeral=True)
