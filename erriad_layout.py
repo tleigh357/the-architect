@@ -484,6 +484,193 @@ async def create_shared(g,client,W,actor,selected_roles):
     print("SHARED SYSTEMS COMPLETE",category.id,"five channels verified; between kingdoms",placed,"original server preserved",flush=True)
     return category.id,placed,len(selected_ids)
 
+
+# Explicitly approved consolidation of the already-completed Noctavia
+# expansion. This separate workflow never adopts names as proof of ownership,
+# never deletes a text/forum/thread/message/role, and leaves Erriad untouched.
+CONDENSE_GROUPS={
+    "Royal Library":("Chronicles",),
+    "Field Guide":("Guilds & Organizations",),
+    "Sacred Crown":("High Sanctum","Royal Guard","Ancient Houses"),
+    "Inhabitants":(),
+    "Crownlands":("Outlying Lands","Behind the Veil"),
+    "Administration":(),
+}
+CONDENSE_PREFIX="☾ ɴᴏᴄᴛᴀᴠɪᴀ | "
+CONDENSE_REASON="Staff-approved Noctavia category consolidation; preserve channels, messages and permissions"
+
+def category_key(name):
+    norm=normalized(name)
+    if "noctavia" not in norm:return None
+    suffix=norm.rsplit("|",1)[-1].strip()
+    known=set(CONDENSE_GROUPS)|{x for row in CONDENSE_GROUPS.values() for x in row}
+    if suffix=="kingdom rp":return "Crownlands"
+    return next((title for title in known if normalized(title)==suffix),None)
+
+async def condense_preview(g,client,W):
+    if g.id!=P.DESTINATION:raise P.ProtectedResource("wrong guild")
+    raw=await g._state.http.get_all_guild_channels(g.id)
+    roles=await g.fetch_roles()
+    base=W.A.snapshot_channels(raw,roles)
+    registry,data=await signed_noctavia(g,client,W,raw)
+    if not registry.complete:raise P.ProtectedResource("Noctavia is not complete")
+    live={int(c["id"]):c for c in raw}
+    by_name={}
+    for cid,record in registry.owned.items():
+        if record["kind"]!="category":continue
+        c=live.get(cid)
+        if c is None:raise P.ProtectedResource("a registered category is missing; review before further changes")
+        if c["type"]!=4:raise P.ProtectedResource("registered category type changed")
+        k=category_key(c["name"])
+        if k is None or k in by_name:raise P.ProtectedResource("registered category name is unfamiliar or ambiguous: "+c["name"])
+        by_name[k]=cid
+    retained=set(CONDENSE_GROUPS)
+    retired={title for group in CONDENSE_GROUPS.values() for title in group}
+    if set(by_name)==retained:raise P.ProtectedResource("Noctavia already has the six consolidated categories")
+    if set(by_name)!=(retained|retired):raise P.ProtectedResource("category roster changed; no consolidation performed")
+    parents={by_name[old]:by_name[dest] for dest,group in CONDENSE_GROUPS.items() for old in group}
+    planned=[]
+    # Sorted by intended destination, original category order, and current
+    # local channel order. Every child of a retired category must be owned.
+    category_order={int(c["id"]):i for i,c in enumerate(cats(raw))}
+    def move_order(c):
+        parent=int(c.get("parent_id") or 0)
+        return (category_order.get(parent,0),int(c.get("position",0)),int(c["id"]))
+    for c in sorted(raw,key=move_order):
+        cid=int(c["id"]);parent=int(c.get("parent_id") or 0)
+        if parent not in parents:continue
+        record=registry.owned.get(cid)
+        kind={0:"channel",15:"forum"}.get(c["type"])
+        if kind is None or not record or record["kind"]!=kind:
+            raise P.ProtectedResource("retiring category contains non-expansion content: "+c["name"]+"; move it manually before consolidating")
+        if record["parent"] not in (parent,parents[parent]):
+            raise P.ProtectedResource("signed channel parent differs: "+c["name"])
+        planned.append({"id":cid,"name":c["name"],"kind":kind,"from":parent,"to":parents[parent]})
+    royal=data["channel_ids"].get("royal-registry")
+    c=live.get(royal)
+    if royal is None or c is None or c["type"]!=0 or registry.owned.get(royal,{}).get("kind")!="channel":
+        raise P.ProtectedResource("royal registry channel unavailable")
+    royal_parent=int(c.get("parent_id") or 0)
+    if royal_parent==by_name["Inhabitants"]:
+        planned.append({"id":royal,"name":c["name"],"kind":"channel","from":royal_parent,"to":by_name["Sacred Crown"]})
+    elif royal_parent!=by_name["Sacred Crown"]:
+        raise P.ProtectedResource("royal registry is outside the approved categories")
+    # Reconcile a previous interrupted approved move only if an authenticated
+    # channel is already at exactly its designated destination.
+    corrections=[]
+    for cid,record in registry.owned.items():
+        if record["kind"] not in ("channel","forum"):continue
+        c=live.get(cid)
+        if c is None:raise P.ProtectedResource("a registered Noctavia channel is missing")
+        parent=int(c.get("parent_id") or 0)
+        if parent==record["parent"]:continue
+        target=parents.get(record["parent"])
+        if cid==royal and record["parent"]==by_name["Inhabitants"]:target=by_name["Sacred Crown"]
+        if parent!=target:raise P.ProtectedResource("unexpected manually moved channel: "+c["name"])
+        corrections.append({"id":cid,"to":parent})
+    if len({m["id"] for m in planned})!=len(planned):
+        raise P.ProtectedResource("duplicate planned move")
+    old_crown=by_name["Crownlands"]
+    new_name=CONDENSE_PREFIX+"Kingdom RP"
+    if any(c["type"]==4 and int(c["id"])!=old_crown and c["name"].casefold()==new_name.casefold() for c in raw):
+        raise P.ProtectedResource("Kingdom RP category name is already in use")
+    plan={"version":1,"guild":g.id,"baseline":P.digest(base),"registry":P.digest(data["registry"]),
+          "retained":{new_name if k=="Crownlands" else live[by_name[k]]["name"]:by_name[k] for k in CONDENSE_GROUPS},
+          "moves":planned,"reconcile":corrections,
+          "rename":{"id":old_crown,"old":live[old_crown]["name"],"new":new_name},
+          "retire":[{"id":by_name[k],"name":live[by_name[k]]["name"]} for k in sorted(retired)]}
+    return base,plan,registry,data
+
+async def condense_receipt(g,client,W,registry,data):
+    # Keep the authenticated original baseline and role/channel ID maps. Only
+    # the signed owned-parent records and empty category records can change.
+    validated=P.Ownership(registry.guild_id,registry.protected,dict(registry.owned),True)
+    control=await client.fetch_channel(data["control"])
+    if control.guild.id!=g.id or validated.owned.get(control.id)!={"kind":"channel","parent":control.category_id}:
+        raise P.ProtectedResource("control registry identity changed")
+    content=W.pack(validated,data["baseline"],data["control"],data["role_ids"],data["channel_ids"],data["plan"])
+    m=await control.send(content=W.CONTROL_MARK+"complete",file=discord.File(io.BytesIO(content),filename=W.FILENAME),allowed_mentions=discord.AllowedMentions.none())
+    readback=await control.fetch_message(m.id)
+    if readback.author.id!=client.user.id or len(readback.attachments)!=1 or await readback.attachments[0].read()!=content:
+        raise P.ProtectedResource("updated signed ownership receipt not verified")
+
+async def condense_execute(g,client,W,actor,approval):
+    if g.id!=P.DESTINATION or not await W.A.may_import(g,actor):
+        raise P.ProtectedResource("authorized Equinox staff only")
+    base,plan,registry,data=await condense_preview(g,client,W)
+    if not hmac.compare_digest(P.digest(plan),approval):
+        raise P.ProtectedResource("reviewed consolidation changed; run a fresh preview")
+    moving={m["id"] for m in plan["moves"]}
+    retiring={c["id"] for c in plan["retire"]}
+    rename=plan["rename"]
+    changed=moving|retiring|{rename["id"]}
+    if changed & registry.protected or not changed.issubset(registry.owned):
+        raise P.ProtectedResource("non-expansion resource in write set")
+    protected=W.protected_only(base,changed)
+    expected={k:dict(v) for k,v in base["channels"].items()}
+    async def check(raw=None):
+        if raw is None:raw=await g._state.http.get_all_guild_channels(g.id)
+        after=W.A.snapshot_channels(raw,await g.fetch_roles())
+        P.verify_protected(protected,after)
+        if after["channels"]!=expected or after["roles"]!=base["roles"]:
+            raise P.ProtectedResource("channel/role configuration differs from the approved operation")
+        return raw
+    raw=await check()
+    print("NOCTAVIA CONDENSE START",actor,"moves",len(moving),"empty categories to retire",len(retiring),P.digest(plan),flush=True)
+    for item in plan["reconcile"]:
+        registry.owned[item["id"]]["parent"]=item["to"]
+    for item in plan["moves"]:
+        cid=item["id"];dest=item["to"]
+        registry.authorize(g.id,"edit",rid=cid,kind=item["kind"],parent=dest)
+        if registry.owned.get(dest,{}).get("kind")!="category" or dest in retiring:
+            raise P.ProtectedResource("invalid destination")
+        current={int(c["id"]):c for c in raw}
+        if int(current[cid].get("parent_id") or 0)!=item["from"]:
+            raise P.ProtectedResource("channel was moved during consolidation")
+        pos=max((int(c.get("position",0)) for c in raw if int(c.get("parent_id") or 0)==dest),default=-1)+1
+        # Only the signed child is included in the position request.
+        # Never synchronize it with the destination's different ACL.
+        await g._state.http.bulk_channel_update(g.id,[{"id":cid,"parent_id":dest,"position":pos,"lock_permissions":False}],reason=CONDENSE_REASON)
+        expected[str(cid)]["parent_id"]=str(dest)
+        raw=await check()
+        registry.owned[cid]["parent"]=dest
+        print("NOCTAVIA CONDENSE MOVED",cid,item["name"],"to",dest,flush=True)
+    if rename["old"]!=rename["new"]:
+        registry.authorize(g.id,"edit",rid=rename["id"],kind="category")
+        cat=await client.fetch_channel(rename["id"])
+        if cat.guild.id!=g.id or not isinstance(cat,discord.CategoryChannel):raise P.ProtectedResource("category rename identity differs")
+        await cat.edit(name=rename["new"],reason=CONDENSE_REASON)
+        expected[str(rename["id"])]["name"]=rename["new"]
+        raw=await check()
+    # Persist the new parents before any category is retired, ensuring staff
+    # editors can still identify the original forum/thread/channel IDs.
+    await condense_receipt(g,client,W,registry,data)
+    for row in plan["retire"]:
+        cid=row["id"]
+        raw=await check()
+        rec=registry.owned.get(cid)
+        current=next((c for c in raw if int(c["id"])==cid),None)
+        if cid not in retiring or cid in registry.protected or rec!={"kind":"category","parent":None} or not current or current["type"]!=4:
+            raise P.ProtectedResource("category retirement authorization differs")
+        if any(int(c.get("parent_id") or 0)==cid for c in raw) or any(r.get("parent")==cid for r in registry.owned.values()):
+            raise P.ProtectedResource("category is not empty: "+row["name"])
+        category=await client.fetch_channel(cid)
+        if not isinstance(category,discord.CategoryChannel) or category.guild.id!=g.id or category.id!=cid:
+            raise P.ProtectedResource("retirement target is not the exact empty owned category")
+        # Deliberately not a generic delete capability: only these seven
+        # separately previewed, empty category containers may be retired.
+        await category.delete(reason=CONDENSE_REASON)
+        del expected[str(cid)]
+        raw=await check()
+        del registry.owned[cid]
+        await condense_receipt(g,client,W,registry,data)
+        print("NOCTAVIA CONDENSE RETIRED EMPTY CATEGORY",cid,row["name"],flush=True)
+    raw=await check()
+    actual={int(c["id"]) for c in raw if c["type"]==4 and registry.owned.get(int(c["id"]),{}).get("kind")=="category"}
+    if actual!=set(plan["retained"].values()):raise P.ProtectedResource("six-category result not verified")
+    print("NOCTAVIA CONDENSE COMPLETE",len(actual),"categories",len(moving),"channels moved",len(retiring),"empty categories retired; no content deleted",flush=True)
+    return len(moving),len(retiring)
+
 async def register(client,W):
     target=discord.Object(id=P.DESTINATION)
     @app_commands.command(name="erriad-layout-preview",description="Preview Lana's new additive Erriad categories without changing existing channels")
@@ -559,6 +746,39 @@ async def register(client,W):
             except Exception as e:
                 print("SHARED SYSTEMS STOPPED",type(e).__name__,str(e),flush=True)
                 await i.followup.send("Stopped: "+str(e)+". No existing channels deleted or edited. If the category exists, do not retry before review.",ephemeral=True)
+    @app_commands.command(name="noctavia-condense-preview",description="Preview six Noctavia categories; preserve every existing channel and message")
+    @app_commands.default_permissions(manage_messages=True)
+    async def condense_preview_command(i:discord.Interaction):
+        if i.guild_id!=P.DESTINATION or i.guild is None:return await i.response.send_message("Wrong server.",ephemeral=True)
+        await i.response.defer(ephemeral=True,thinking=True)
+        try:
+            if not await W.A.may_import(i.guild,i.user.id):raise P.ProtectedResource("authorized Equinox staff only")
+            _,plan,_,_=await condense_preview(i.guild,client,W)
+            detail="\\n".join("• "+name for name in plan["retained"])
+            retired="; ".join(x["name"] for x in plan["retire"])
+            await i.followup.send("**Read-only preview: nothing changed.**\\n"+detail+
+                f"\\n{len(plan['moves'])} existing channels/forums move in place with unchanged permissions and history. Seven empty category containers retired only after every child is safely moved: {retired}."+
+                "\\nErriad and Shared Systems are protected. No channel, thread, message, or role will be deleted.\\nApproval digest: `"+P.digest(plan)+"`\\nUse /noctavia-condense with this digest.",
+                file=discord.File(io.BytesIO(P.canonical(plan)),filename="Noctavia-Consolidation-Preview.json"),ephemeral=True)
+            print("NOCTAVIA CONDENSE PREVIEW",len(plan["moves"]),P.digest(plan),"no writes",flush=True)
+        except Exception as e:
+            print("NOCTAVIA CONDENSE PREVIEW STOPPED",type(e).__name__,str(e),flush=True)
+            await i.followup.send("Read-only preview blocked: "+str(e)+". No writes.",ephemeral=True)
+    @app_commands.command(name="noctavia-condense",description="Move owned Noctavia channels in place and retire only seven verified empty categories")
+    @app_commands.default_permissions(manage_messages=True)
+    async def condense_command(i:discord.Interaction,approval_digest:str):
+        if i.guild_id!=P.DESTINATION or i.guild is None:return await i.response.send_message("Wrong server.",ephemeral=True)
+        await i.response.defer(ephemeral=True,thinking=True)
+        if W.LOCK.locked():return await i.followup.send("Another operation is running; do not retry yet.",ephemeral=True)
+        async with W.LOCK:
+            try:
+                moved,retired=await condense_execute(i.guild,client,W,i.user.id,approval_digest.strip())
+                await i.followup.send(f"Noctavia consolidated into six categories. {moved} existing channels and forums moved in place; {retired} verified empty category containers retired. All channel IDs, permissions, messages, lore and roles preserved. Erriad and Shared Systems untouched.",ephemeral=True)
+            except Exception as e:
+                print("NOCTAVIA CONDENSE STOPPED",type(e).__name__,str(e),flush=True)
+                await i.followup.send("Consolidation stopped: "+str(e)+". No channel, role, thread, or message deletion performed. Review before retrying.",ephemeral=True)
+    client.tree.add_command(condense_preview_command,guild=target)
+    client.tree.add_command(condense_command,guild=target)
     client.tree.add_command(shared_command,guild=target)
     client.tree.add_command(forum_posts_command,guild=target)
     client.tree.add_command(finish_command,guild=target)
