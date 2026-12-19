@@ -3017,6 +3017,144 @@ async def startup_noctavia_link_audit(client,W):
     except Exception as exc:
         print("NOCTAVIA LINK AUDIT STOPPED",type(exc).__name__,str(exc),flush=True)
 
+
+# Curated cross-references into the existing ten-volume library. Only the
+# original public location/house guides are edited, never member scene posts.
+LORE_BY_GUIDE={
+    "Guard Barracks":("X","IV"), "Military Council":("X","IV"),
+    "Noble Parlour":("III","VI"), "Noble Assembly":("III","IV"),
+    "The Capital":("V","VI"), "Capital Streets & Markets":("V","IX"),
+    "Inns & Taverns":("VI","IX"), "Forest of Ostrahn":("V","II"),
+    "Vauclaire Basin":("V","VI"), "Lake Orsanne":("V","II"),
+    "Dravennic Range":("V","X"), "Coast of Merault":("V","IX"),
+    "The Borderlands":("V","X"),
+    "House D’Auvren":("III","IV"), "House Vardonne":("III","IV"),
+    "House Draust":("III","IV"), "House Bellecour":("III","IV"),
+    "House Mornavec":("III","IV"), "House Ordelain":("III","IV"),
+    "Throne Room":("IV","I"), "Royal Ballroom":("III","VI"),
+    "Council Chamber":("IV","III"), "Diplomatic Chambers":("IV","I"),
+    "Cathedral & Temples":("II","V"), "Clerical Council":("II","IV"),
+    "The Inquisition":("II","VII"),
+    "Velvet Parlour":("VIII","VI"), "Velvet Salons":("VIII","VI"),
+    "The Whisper Market":("VIII","IX"),
+}
+LORE_VOLUME_TITLES={
+    "I":"History","II":"Religion","III":"Bloodlines and Noble Houses",
+    "IV":"Government and Law","V":"Geography and Places",
+    "VI":"Daily Life and Culture","VII":"Magic and Species",
+    "VIII":"Underground Society","IX":"Commerce and Economy",
+    "X":"Military and Defense",
+}
+LORE_LINK_FIELD="Read the lore"
+
+async def link_noctavia_lore(g,client,W,actor):
+    if g.id!=P.DESTINATION or not await W.A.may_import(g,actor):
+        raise P.ProtectedResource("authorized Equinox staff only")
+    roles={r.id:r for r in await g.fetch_roles()}
+    default=roles[g.id];verified=roles.get(VERIFIED_ACCESS_ROLE)
+    if not verified or verified.name!="Verified":
+        raise P.ProtectedResource("existing Verified role unavailable")
+    async def snapshot():
+        return {int(r["id"]):r for r in await g._state.http.get_all_guild_channels(g.id)}
+    def public_forum(raw,cid,key):
+        row=raw.get(cid)
+        parent=raw.get(int(row.get("parent_id") or 0)) if row else None
+        return bool(row and row.get("type")==15 and not row.get("nsfw",False)
+            and access_channel_key(row["name"])==key and parent and parent.get("type")==4
+            and "noctavia" in normalized(parent["name"])
+            and "legacy" not in normalized(parent["name"])
+            and "administration" not in normalized(parent["name"])
+            and access_effective(row,verified,default)&ACCESS_VIEW
+            and access_effective(row,verified,default)&ACCESS_READ)
+    raw=await snapshot()
+    if not public_forum(raw,NAV_LIBRARY,"royal-library"):
+        raise P.ProtectedResource("Royal Library no longer publicly readable")
+    f=await client.fetch_channel(NAV_LIBRARY)
+    if not isinstance(f,discord.ForumChannel) or f.guild.id!=g.id:
+        raise P.ProtectedResource("Royal Library identity differs")
+    library=await simple_forum_posts(g,f)
+    async def find_reference(title):
+        matches=[p for p in library.values() if post_title_key(p.name)==post_title_key(title)]
+        if len(matches)!=1:
+            raise P.ProtectedResource("library reference missing or ambiguous: "+title)
+        t=matches[0];m=await t.fetch_message(t.id)
+        if (t.guild.id!=g.id or t.parent_id!=NAV_LIBRARY or t.type==discord.ChannelType.private_thread
+            or m.author.id!=client.user.id or m.channel.id!=t.id or not m.embeds):
+            raise P.ProtectedResource("library reference identity differs: "+title)
+        return t
+    index=await find_reference("Start here · Library index")
+    if index.id!=1583330081491787807:
+        raise P.ProtectedResource("library index ID differs")
+    volumes={}
+    for key,title in LORE_VOLUME_TITLES.items():
+        # Match the canonical titles already published by the library importer.
+        vol=W.lib.VOLUMES.get(key)
+        if not vol or audit_label(vol[0])!=audit_label(title):
+            raise P.ProtectedResource("volume title differs: "+key+" · "+title)
+        full_title=key+" · "+vol[0]
+        volumes[key]=(full_title,(await find_reference(full_title)).id)
+    def link(label,cid):
+        return f"[{label}](https://discord.com/channels/{g.id}/{cid})"
+    # Resolve everything before the first edit, so missing targets do not
+    # create broken links or cause an avoidable partially linked directory.
+    plan=[];skips=[]
+    forum_keys={cid:key for _,items in CLEAN_DIRECTORY for _,cid,key in items}
+    for _,(tid,parent,title) in LEGACY_LINK_GUIDES.items():
+        if title not in LORE_BY_GUIDE:raise P.ProtectedResource("missing lore selection: "+title)
+        if not public_forum(raw,parent,forum_keys.get(parent,"")):
+            skips.append(title+" (forum not publicly readable)");continue
+        try:
+            t=await client.fetch_channel(tid)
+            if (not isinstance(t,discord.Thread) or t.guild.id!=g.id or t.parent_id!=parent
+                or t.type==discord.ChannelType.private_thread or post_title_key(t.name)!=post_title_key(title)):
+                skips.append(title+" (reference identity differs)");continue
+            m=await t.fetch_message(t.id)
+            if (m.author.id!=client.user.id or m.channel.id!=t.id or len(m.embeds)!=1
+                or m.embeds[0].title!="❦  "+title):
+                skips.append(title+" (not original guide)");continue
+            old=m.embeds[0];e=old.copy()
+            value=" · ".join(link(*volumes[key]) for key in LORE_BY_GUIDE[title])
+            value+="\n"+link("Start here · Library index",index.id)
+            matches=[i for i,v in enumerate(e.fields) if v.name==LORE_LINK_FIELD]
+            if len(matches)>1:
+                skips.append(title+" (duplicate lore fields)");continue
+            if matches:e.set_field_at(matches[0],name=LORE_LINK_FIELD,value=value,inline=False)
+            else:e.add_field(name=LORE_LINK_FIELD,value=value,inline=False)
+            # Do not imply that a removed legacy room necessarily still exists.
+            if e.description:
+                e.description=e.description.replace(
+                    "Earlier writing remains preserved in Legacy RP. Ask staff if you need access to the archived room.",
+                    "For earlier scenes, ask staff about historical records.")
+            if len(e)>6000 or len(e.fields)>25 or len(value)>1024:
+                skips.append(title+" (guide embed is full)");continue
+            plan.append((t,m,e,title,value))
+        except discord.HTTPException as exc:
+            skips.append(title+" (reference unavailable)")
+    if not plan:raise P.ProtectedResource("no original public location guides could be verified")
+    changed=0;already=0;verified_count=0
+    for t,m,e,title,value in plan:
+        current=await snapshot()
+        if not public_forum(current,NAV_LIBRARY,"royal-library") or not public_forum(current,t.parent_id,forum_keys[t.parent_id]):
+            raise P.ProtectedResource("forum visibility changed during cross-linking")
+        fresh=await t.fetch_message(m.id)
+        if fresh.author.id!=client.user.id or [x.to_dict() for x in fresh.embeds]!=[x.to_dict() for x in m.embeds]:
+            skips.append(title+" (guide changed while reviewing)");continue
+        if m.embeds[0].to_dict()==e.to_dict():
+            already+=1
+        else:
+            back=await simple_edit_reference(client,t,fresh,e)
+            if len(back.embeds)!=1 or not any(v.name==LORE_LINK_FIELD and v.value==value for v in back.embeds[0].fields):
+                raise P.ProtectedResource("lore link readback differs: "+title)
+            changed+=1
+        verified_count+=1
+        print("NOCTAVIA LORE GUIDE LINKED",t.id,title,"volumes",*LORE_BY_GUIDE[title],flush=True)
+    report=await audit_noctavia_links(g,client,W,actor,repair=False)
+    print("NOCTAVIA LORE LINKS COMPLETE",json.dumps({"guides":verified_count,"changed":changed,"already":already,
+        "skipped":skips,"verified_links":report["verified"],"links":report["discord_links"],
+        "issues":len(report["issues"]),"scan_errors":len(report["scan_errors"])},ensure_ascii=False),flush=True)
+    return verified_count,changed,already,skips,report
+
+
 async def register(client,W):
     target=discord.Object(id=P.DESTINATION)
     @app_commands.command(name="erriad-layout-preview",description="Preview Lana's new additive Erriad categories without changing existing channels")
@@ -3247,6 +3385,23 @@ async def register(client,W):
                 print("NOCTAVIA LINK AUDIT STOPPED",type(exc).__name__,str(exc),flush=True)
                 await i.followup.send("Link audit paused: "+str(exc)+". No channels, roles or player posts deleted; any completed reference edits remain intact.",ephemeral=True)
     client.tree.add_command(verify_links_command,guild=target)
+
+    @app_commands.command(name="noctavia-link-lore",description="Link each public location and house guide to the relevant lore and Royal Library index")
+    @app_commands.default_permissions(manage_messages=True)
+    async def link_lore_command(i:discord.Interaction):
+        if i.guild_id!=P.DESTINATION or i.guild is None:return await i.response.send_message("Wrong server.",ephemeral=True)
+        await i.response.defer(ephemeral=True,thinking=True)
+        if W.LOCK.locked():return await i.followup.send("Another operation is running; retry afterward.",ephemeral=True)
+        async with W.LOCK:
+            try:
+                n,changed,already,skips,report=await link_noctavia_lore(i.guild,client,W,i.user.id)
+                await i.followup.send(f"**Noctavia lore links refreshed.** {n}/29 public location and house guides now link to the relevant volumes and library index ({changed} edited, {already} already correct). {report['verified']}/{report['discord_links']} total Discord links verified; {len(report['issues'])} link issues and {len(report['scan_errors'])} scan errors. No channels, roles, permissions, manuscripts or player posts changed."+
+                    ("\nNeeds review: "+"; ".join(skips) if skips else ""),ephemeral=True,allowed_mentions=discord.AllowedMentions.none())
+            except Exception as exc:
+                print("NOCTAVIA LORE LINKS STOPPED",type(exc).__name__,str(exc),flush=True)
+                await i.followup.send("Lore cross-linking paused: "+str(exc)+". Prior link edits may be complete; no channels, permissions, manuscripts or player posts removed.",ephemeral=True)
+    client.tree.add_command(link_lore_command,guild=target)
+
 
 
     @app_commands.command(name="noctavia-simplify",description="Organize Noctavia like Erriad, preserve lore, create public application forms and update navigation")
