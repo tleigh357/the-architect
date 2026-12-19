@@ -2165,8 +2165,6 @@ async def repair_noctavia_navigation(g,client,W,actor):
         if e.to_dict()==old.to_dict():continue
         if len(e)>6000 or any(len(f.value)>1024 for f in e.fields) or len(e.description or "")>4096:
             raise P.ProtectedResource("navigation edit exceeds Discord embed limits")
-        if t.archived:
-            skips.append(t.name+" (archived; not reopened automatically)");continue
         edits.append((t,m,e))
     # Check the original index's stale links and required additions before edits.
     index_edit=next((e for t,m,e in edits if t.id==matches[0].id),None)
@@ -2179,14 +2177,88 @@ async def repair_noctavia_navigation(g,client,W,actor):
         fresh=await t.fetch_message(m.id)
         if fresh.author.id!=client.user.id or fresh.embeds[0].to_dict()!=m.embeds[0].to_dict():
             raise P.ProtectedResource("reference changed during review: "+t.name)
-        await m.edit(embed=e,allowed_mentions=discord.AllowedMentions.none())
-        back=await t.fetch_message(m.id)
-        if back.embeds[0].description!=e.description or [(x.name,x.value) for x in back.embeds[0].fields]!=[(x.name,x.value) for x in e.fields]:
-            raise P.ProtectedResource("updated link readback differed: "+t.name)
-        changed.append(t.name)
+        state=await client.fetch_channel(t.id)
+        if not isinstance(state,discord.Thread) or state.parent_id!=t.parent_id:
+            raise P.ProtectedResource("reference thread identity differs: "+t.name)
+        was_archived=state.archived
+        was_locked=state.locked
+        try:
+            if was_archived:
+                await state.edit(archived=False,reason="Temporarily reopen the Architect's reference post solely to repair stale links")
+            await m.edit(embed=e,allowed_mentions=discord.AllowedMentions.none())
+            back=await t.fetch_message(m.id)
+            if back.embeds[0].description!=e.description or [(x.name,x.value) for x in back.embeds[0].fields]!=[(x.name,x.value) for x in e.fields]:
+                raise P.ProtectedResource("updated link readback differed: "+t.name)
+            changed.append(t.name)
+        finally:
+            if was_archived:
+                await state.edit(archived=True,locked=was_locked,reason="Restore the reference post's original archive and lock state")
+                restored=await client.fetch_channel(t.id)
+                if not restored.archived or restored.locked!=was_locked:
+                    raise P.ProtectedResource("archive state readback differs: "+t.name)
     print("NOCTAVIA NAVIGATION REPAIR COMPLETE",len(changed),changed,"skips",skips,flush=True)
     return changed,skips
 
+
+
+# Read-only layout and public guide-format audit. Do not inspect player RP
+# messages, protected channels or foreign guilds. A limited sample of public
+# reference starter metadata describes formatting without copying prose.
+async def audit_equniox_formats(g,client,W,actor=None):
+    if g.id!=P.DESTINATION or (actor is not None and not await W.A.may_import(g,actor)):
+        raise P.ProtectedResource("Equinox staff only")
+    raw=await g._state.http.get_all_guild_channels(g.id);roles=await g.fetch_roles()
+    rolemap={r.id:r for r in roles};default=rolemap[g.id];verified=rolemap.get(VERIFIED_ACCESS_ROLE)
+    if not verified or verified.name!="Verified":raise P.ProtectedResource("Verified role unavailable")
+    parents={int(c["id"]):c for c in raw if c.get("type")==4}
+    active=await g.active_threads()
+    report=[]
+    ref_samples={"history-and-lore","gods-and-religion","life-in-erriad","races-and-species",
+        "bestiary","the-monarchy","the-royal-court","nobility","royal-decrees",
+        "character-applications","character-guide","rosters","guilds-and-organizations"}
+    for pid,p in sorted(parents.items(),key=lambda a:a[1].get("position",0)):
+        name=normalized(p["name"])
+        if not any(k in name for k in ("erriad","noctavia","living world","shared systems","getting started")):continue
+        channels=[]
+        for row in sorted(raw,key=lambda c:c.get("position",0)):
+            if int(row.get("parent_id") or 0)!=pid or row.get("type") not in (0,15):continue
+            key=access_channel_key(row["name"])
+            is_visible=bool(access_effective(row,verified,default)&ACCESS_VIEW)
+            channels.append({"id":str(row["id"]),"name":row["name"],"kind":row["type"],"verified":is_visible,
+                "tags":[t.get("name") for t in row.get("available_tags",[])],"topic":(row.get("topic") or "")[:140]})
+        record={"category":p["name"],"id":str(pid),"channels":channels}
+        report.append(record)
+        # Split metadata into one log per channel if a category is too long.
+        print("EQUINOX FORMAT CATEGORY "+json.dumps({"category":p["name"],"id":str(pid),"channels":[{"id":x["id"],"name":x["name"],"kind":x["kind"],"verified":x["verified"]} for x in channels]},ensure_ascii=False),flush=True)
+        for c in channels:
+            if c["kind"]!=15 or not c["verified"] or access_channel_key(c["name"]) not in ref_samples:continue
+            try:
+                f=await client.fetch_channel(int(c["id"]))
+                if not isinstance(f,discord.ForumChannel) or f.guild.id!=g.id:continue
+                posts={t.id:t for t in active if t.parent_id==f.id}
+                async for t in f.archived_threads(limit=8):
+                    if t.parent_id==f.id:posts[t.id]=t
+                samples=[]
+                for t in list(posts.values())[:12]:
+                    # Only describe reference starts, not subsequent comments.
+                    m=await t.fetch_message(t.id)
+                    headings=[line.strip()[:85] for line in m.content.splitlines() if line.lstrip().startswith(("#","**","__"))][:8]
+                    samples.append({"title":t.name,"archived":t.archived,"pinned":bool(t.flags.pinned),"embeds":len(m.embeds),
+                        "fields":[z.name for e in m.embeds for z in e.fields][:12],
+                        "headings":headings,"attachments":len(m.attachments),
+                        "images":sum(bool(e.image.url or e.thumbnail.url) for e in m.embeds)+sum(bool(a.content_type and a.content_type.startswith("image/")) for a in m.attachments),
+                        "template":any(q in (t.name+" "+m.content[:1000]).casefold() for q in ("template","application","form","apply"))})
+                print("EQUINOX FORMAT FORUM "+json.dumps({"category":p["name"],"name":c["name"],"id":c["id"],"tags":c["tags"],"topic":c["topic"],"posts":samples},ensure_ascii=False),flush=True)
+            except Exception as exc:
+                print("EQUINOX FORMAT SAMPLE SKIPPED",c["name"],type(exc).__name__,flush=True)
+    return report
+
+async def startup_equniox_format_audit(client,W):
+    try:
+        g=client.get_guild(P.DESTINATION)
+        if g:await audit_equniox_formats(g,client,W)
+    except Exception as exc:
+        print("EQUINOX FORMAT AUDIT STOPPED",type(exc).__name__,str(exc),flush=True)
 
 async def register(client,W):
     target=discord.Object(id=P.DESTINATION)
@@ -2406,6 +2478,7 @@ async def register(client,W):
     client.tree.add_command(access_audit_command,guild=target)
     client.tree.add_command(access_open_command,guild=target)
     asyncio.create_task(startup_noctavia_access_audit(client,W))
+    asyncio.create_task(startup_equniox_format_audit(client,W))
 
     client.tree.add_command(rp_finish_command,guild=target)
     client.tree.add_command(rp_forums_command,guild=target)
