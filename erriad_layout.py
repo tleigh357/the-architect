@@ -1913,12 +1913,44 @@ async def noctavia_access_open(g,client,W,actor,verified_role):
     print("NOCTAVIA ACCESS COMPLETE",role.name,role.id,"opened",updated,"already visible",already,"skipped",skipped,flush=True)
     return updated,already,skipped
 
+
+async def noctavia_live_access_audit(g,client,W,actor=None):
+    if g.id!=P.DESTINATION or (actor is not None and not await W.A.may_import(g,actor)):
+        raise P.ProtectedResource("authorized Equinox staff only")
+    raw=await g._state.http.get_all_guild_channels(g.id)
+    roles=await g.fetch_roles()
+    default=next(r for r in roles if r.id==g.id)
+    parents={int(c["id"]):c["name"] for c in raw if c.get("type")==4
+             and "noctavia" in normalized(c["name"])}
+    children=[c for c in raw if int(c.get("parent_id") or 0) in parents and c.get("type") in (0,15)]
+    general=[c for c in children if not any(x in normalized(parents[int(c["parent_id"])])
+        for x in ("administration","legacy"))]
+    counts=[{"name":r.name,"id":r.id,"visible":sum(bool(access_effective(c,r,default)&ACCESS_VIEW) for c in general),
+        "managed":r.managed,"admin":r.permissions.administrator} for r in roles if not r.managed]
+    print("NOCTAVIA LIVE ACCESS ROLES "+json.dumps({"total_nonadmin_channels":len(general),
+        "roles":counts},ensure_ascii=False),flush=True)
+    for pid,cat in parents.items():
+        rows=[]
+        for c in children:
+            if int(c["parent_id"])!=pid:continue
+            allows=[r.name for r in roles if not r.managed and not r.permissions.administrator
+                and access_effective(c,r,default)&ACCESS_VIEW]
+            rows.append({"id":int(c["id"]),"name":c["name"],"visible_to":allows,"nsfw":c.get("nsfw",False)})
+        print("NOCTAVIA LIVE ACCESS CATEGORY "+json.dumps({"category":cat,"id":pid,"channels":rows},ensure_ascii=False),flush=True)
+    return {"registry_verified":False,"public":len(general),"restricted":len(children)-len(general),
+        "everyone_visible":sum(bool(access_effective(c,default,default)&ACCESS_VIEW) for c in general),
+        "existing_roles":counts,"category_names":list(parents.values())}
+
 async def startup_noctavia_access_audit(client,W):
     try:
         g=client.get_guild(P.DESTINATION)
         if g is not None:await noctavia_access_audit(g,client,W)
     except Exception as exc:
         print("NOCTAVIA ACCESS AUDIT STOPPED",type(exc).__name__,str(exc),flush=True)
+        try:
+            if g is not None:await noctavia_live_access_audit(g,client,W)
+        except Exception as fallback_error:
+            print("NOCTAVIA LIVE ACCESS AUDIT STOPPED",type(fallback_error).__name__,str(fallback_error),flush=True)
 
 
 async def register(client,W):
@@ -2092,10 +2124,13 @@ async def register(client,W):
         if i.guild_id!=P.DESTINATION or i.guild is None:return await i.response.send_message("Wrong server.",ephemeral=True)
         await i.response.defer(ephemeral=True,thinking=True)
         try:
-            report=await noctavia_access_audit(i.guild,client,W,i.user.id)
+            try:
+                report=await noctavia_access_audit(i.guild,client,W,i.user.id)
+            except P.ProtectedResource:
+                report=await noctavia_live_access_audit(i.guild,client,W,i.user.id)
             detail=f"**Noctavia access audit — no changes.**\n{report['public']} public channels/forums; {report['restricted']} restricted or review-only channels left untouched. {report['everyone_visible']} public channels visible without any role."
             detail+="\nExisting roles and current public channel visibility:\n"+"\n".join(f"• {r['name']}: {r['visible']}/{report['public']}" for r in report["existing_roles"])
-            await i.followup.send(detail[:1800]+"\nUse /noctavia-open-access with the existing rules-accepted role.",file=discord.File(io.BytesIO(json.dumps(report,indent=2,ensure_ascii=False).encode()),filename="Noctavia-Access-Audit.json"),ephemeral=True)
+            await i.followup.send(detail[:1700]+("\nRegistry verified. Use /noctavia-open-access with the existing rules-accepted role." if report.get("registry_verified",True) else "\nOwnership registry unavailable. Read-only category totals include private rooms; permission changes remain blocked."),file=discord.File(io.BytesIO(json.dumps(report,indent=2,ensure_ascii=False).encode()),filename="Noctavia-Access-Audit.json"),ephemeral=True)
         except Exception as exc:
             await i.followup.send("Audit stopped: "+str(exc)+". No writes.",ephemeral=True)
 
