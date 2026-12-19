@@ -2041,6 +2041,153 @@ async def startup_noctavia_access_audit(client,W):
             print("NOCTAVIA LIVE ACCESS AUDIT STOPPED",type(fallback_error).__name__,str(fallback_error),flush=True)
 
 
+
+# Public directory repair for the exact legacy-to-forum pairs verified in
+# Equinox's live channel audit. No channel, role, permission or writer message
+# is changed. The obsolete import receipt is not used as proof of ownership.
+NAV_LEGACY_PARENT=1583502397395697734
+NAV_RP_PARENT=1583305779199344681
+NAV_LIBRARY=1583303210607706152
+NAV_LIBRARY_PARENT=1583303202894381146
+NAV_ROUTES=(
+    (1583304247385137277,"guard-barracks",1583502034869686462,"royal-guard"),
+    (1583304480710074418,"military-council",1583502034869686462,"royal-guard"),
+    (1583304508669300887,"noble-parlour",1583501815692001481,"noble-society"),
+    (1583304735002460352,"noble-assembly",1583501815692001481,"noble-society"),
+    (1583329401448177675,"the-capital",1583502065295163422,"the-capital"),
+    (1583329407324389529,"capital-streets",1583502065295163422,"the-capital"),
+    (1583329413469311086,"inn-and-tavern",1583502065295163422,"the-capital"),
+    (1583329474706145380,"forest-of-ostrahn",1583502102179750059,"forest-of-ostrahn"),
+    (1583329482671001753,"vauclaire-basin",1583502123100807208,"vauclaire-basin"),
+    (1583329492175429632,"lake-orsanne",1583502143799820439,"lake-orsanne"),
+    (1583329497502056550,"dravennic-range",1583502298443812884,"dravennic-range"),
+    (1583329502841544845,"coast-of-merault",1583502319251751132,"coast-of-merault"),
+    (1583329508075905024,"the-borderlands",1583502337933185155,"the-borderlands"),
+)
+NAV_INDEX_ADDITIONS={
+    "Field Guide":((1583476725432713367,1583303221408174242,"races-and-species",15),),
+    "Inhabitants":((1583501784087793830,1583305251799175180,"discover-noctavia",0),
+        (1583501795043311829,1583305251799175180,"rosters",15)),
+    "Crownlands":((1583501805696983140,NAV_RP_PARENT,"npc-encounters",0),),
+}
+
+def fix_noctavia_mentions(value,replacements):
+    if not value:return value
+    for old,new in replacements.items():
+        value=value.replace(f"<#{old}>",f"<#{new}>")
+        value=value.replace(f"https://discord.com/channels/{P.DESTINATION}/{old}",
+                            f"https://discord.com/channels/{P.DESTINATION}/{new}")
+    # Remove duplicates where two retired rooms now share the same forum.
+    if " · " in value:
+        parts=value.split(" · ")
+        value=" · ".join(p for i,p in enumerate(parts) if not (p.startswith("<#") and p.endswith(">") and p in parts[:i]))
+    return value
+
+async def repair_noctavia_navigation(g,client,W,actor):
+    if g.id!=P.DESTINATION or not await W.A.may_import(g,actor):
+        raise P.ProtectedResource("authorized Equinox staff only")
+    roles=await g.fetch_roles()
+    rolemap={r.id:r for r in roles};default=rolemap[g.id];verified=rolemap.get(VERIFIED_ACCESS_ROLE)
+    if verified is None or verified.name!="Verified" or verified.managed:
+        raise P.ProtectedResource("Verified role unavailable")
+    raw=await g._state.http.get_all_guild_channels(g.id);live={int(c["id"]):c for c in raw}
+    def require(cid,parent,key,kind):
+        row=live.get(cid);p=live.get(parent)
+        if (not row or not p or p.get("type")!=4 or "noctavia" not in normalized(p["name"])
+            or row.get("type")!=kind or int(row.get("parent_id") or 0)!=parent
+            or access_channel_key(row["name"])!=key):
+            raise P.ProtectedResource("navigation destination changed: "+key)
+        if not access_effective(row,verified,default)&ACCESS_VIEW:
+            raise P.ProtectedResource("Verified cannot see navigation destination: "+key)
+        return row
+    require(NAV_LIBRARY,NAV_LIBRARY_PARENT,"royal-library",15)
+    replacements={}
+    for old,oldkey,new,key in NAV_ROUTES:
+        source=live.get(old)
+        if source and (int(source.get("parent_id") or 0)!=NAV_LEGACY_PARENT
+                       or access_channel_key(source["name"])!=oldkey):
+            raise P.ProtectedResource("old RP room no longer matches archived location: "+oldkey)
+        require(new,NAV_RP_PARENT,key,15)
+        replacements[old]=new
+    for items in NAV_INDEX_ADDITIONS.values():
+        for cid,parent,key,kind in items:require(cid,parent,key,kind)
+    forum_ids={NAV_LIBRARY,*replacements.values()}
+    forums={}
+    for cid in forum_ids:
+        f=await client.fetch_channel(cid)
+        if not isinstance(f,discord.ForumChannel) or f.guild.id!=g.id:
+            raise P.ProtectedResource("forum identity changed")
+        forums[cid]=f
+    threads={fid:{} for fid in forum_ids}
+    for t in await g.active_threads():
+        if t.parent_id in threads:threads[t.parent_id][t.id]=t
+    for f in forums.values():
+        async for t in f.archived_threads(limit=None):
+            if t.parent_id!=f.id:raise P.ProtectedResource("archived forum parent differs")
+            threads[f.id][t.id]=t
+    exact_index="Start here · Library index"
+    volume_names={post_title_key(k+" · "+v[0]) for k,v in W.lib.VOLUMES.items()}
+    matches=[t for t in threads[NAV_LIBRARY].values() if post_title_key(t.name)==post_title_key(exact_index)]
+    if len(matches)!=1:raise P.ProtectedResource("library index is missing or ambiguous")
+    selected=[]
+    for t in threads[NAV_LIBRARY].values():
+        if post_title_key(t.name) in volume_names or t.id==matches[0].id:
+            selected.append((t,"index" if t.id==matches[0].id else "volume"))
+    route_names={new:key for _,_,new,key in NAV_ROUTES}
+    location_titles={slug:{post_title_key(label) for _,label in parts} for slug,_,parts in RP_GROUPS}
+    for fid,key in route_names.items():
+        for t in threads[fid].values():
+            if post_title_key(t.name) in location_titles.get(key,set()):selected.append((t,"location"))
+    edits=[];skips=[]
+    for t,kind in selected:
+        m=await t.fetch_message(t.id)
+        if m.author.id!=client.user.id or m.channel.id!=t.id or len(m.embeds)!=1:
+            if kind=="index":raise P.ProtectedResource("library index is not the Architect's original embed")
+            skips.append(t.name+" (not the original Architect guide)");continue
+        old=m.embeds[0];e=old.copy()
+        if kind=="index" and (not old.title or "In Tenebris, Aeternitas" not in (old.footer.text or "")):
+            raise P.ProtectedResource("library index marker differs")
+        if kind=="location":
+            desc=e.description or ""
+            updated=desc
+            for oid in replacements:
+                updated=updated.replace("**Original location & existing scene history**\n"+f"<#{oid}>",
+                    "**Scene history**\nEarlier writing is preserved in Legacy RP. Ask staff if you need an archived scene.")
+            e.description=fix_noctavia_mentions(updated,replacements)
+        elif e.description:
+            e.description=fix_noctavia_mentions(e.description,replacements)
+        for index,f in enumerate(e.fields):
+            value=fix_noctavia_mentions(f.value,replacements)
+            if kind=="index":
+                for cid,_,_,_ in NAV_INDEX_ADDITIONS.get(f.name,()):
+                    if f"<#{cid}>" not in value:value+=" · "+f"<#{cid}>"
+            if value!=f.value:e.set_field_at(index,name=f.name,value=value,inline=f.inline)
+        if e.to_dict()==old.to_dict():continue
+        if len(e)>6000 or any(len(f.value)>1024 for f in e.fields) or len(e.description or "")>4096:
+            raise P.ProtectedResource("navigation edit exceeds Discord embed limits")
+        if t.archived:
+            skips.append(t.name+" (archived; not reopened automatically)");continue
+        edits.append((t,m,e))
+    # Check the original index's stale links and required additions before edits.
+    index_edit=next((e for t,m,e in edits if t.id==matches[0].id),None)
+    if index_edit is None:
+        m=await matches[0].fetch_message(matches[0].id)
+        if any(f"<#{oid}>" in str(m.embeds[0].to_dict()) for oid in replacements):
+            raise P.ProtectedResource("library index needs editing but is archived or unavailable")
+    changed=[]
+    for t,m,e in edits:
+        fresh=await t.fetch_message(m.id)
+        if fresh.author.id!=client.user.id or fresh.embeds[0].to_dict()!=m.embeds[0].to_dict():
+            raise P.ProtectedResource("reference changed during review: "+t.name)
+        await m.edit(embed=e,allowed_mentions=discord.AllowedMentions.none())
+        back=await t.fetch_message(m.id)
+        if back.embeds[0].description!=e.description or [(x.name,x.value) for x in back.embeds[0].fields]!=[(x.name,x.value) for x in e.fields]:
+            raise P.ProtectedResource("updated link readback differed: "+t.name)
+        changed.append(t.name)
+    print("NOCTAVIA NAVIGATION REPAIR COMPLETE",len(changed),changed,"skips",skips,flush=True)
+    return changed,skips
+
+
 async def register(client,W):
     target=discord.Object(id=P.DESTINATION)
     @app_commands.command(name="erriad-layout-preview",description="Preview Lana's new additive Erriad categories without changing existing channels")
@@ -2239,6 +2386,23 @@ async def register(client,W):
             except Exception as exc:
                 print("NOCTAVIA ACCESS OPEN STOPPED",type(exc).__name__,str(exc),flush=True)
                 await i.followup.send("Access update paused: "+str(exc)+". Prior verified updates may be applied; no roles or channels deleted.",ephemeral=True)
+
+    @app_commands.command(name="noctavia-fix-links",description="Replace inaccessible legacy roleplay references with current Noctavia forum links")
+    @app_commands.default_permissions(manage_messages=True)
+    async def fix_nav_command(i:discord.Interaction):
+        if i.guild_id!=P.DESTINATION or i.guild is None:return await i.response.send_message("Wrong server.",ephemeral=True)
+        await i.response.defer(ephemeral=True,thinking=True)
+        if W.LOCK.locked():return await i.followup.send("Another operation is running; retry afterward.",ephemeral=True)
+        async with W.LOCK:
+            try:
+                changed,skips=await repair_noctavia_navigation(i.guild,client,W,i.user.id)
+                await i.followup.send("**Noctavia navigation repaired.** "+str(len(changed))+" bot-authored directory and location embeds updated. 13 obsolete RP references now point to the corresponding current forums; no roles, channels, permissions, manuscripts or player posts changed."+
+                   ("\nNeeds manual review: "+"; ".join(skips) if skips else ""),ephemeral=True)
+            except Exception as exc:
+                print("NOCTAVIA NAVIGATION REPAIR STOPPED",type(exc).__name__,str(exc),flush=True)
+                await i.followup.send("Navigation repair paused: "+str(exc)+". No channels, roles or player posts removed; prior reference edits may have completed.",ephemeral=True)
+    client.tree.add_command(fix_nav_command,guild=target)
+
     client.tree.add_command(access_audit_command,guild=target)
     client.tree.add_command(access_open_command,guild=target)
     asyncio.create_task(startup_noctavia_access_audit(client,W))
