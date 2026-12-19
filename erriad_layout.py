@@ -1775,6 +1775,152 @@ async def noctavia_finish_rp(g,client,W,actor):
         "archived histories",archived,"reference edits",edits,"kept",keep,"skipped",skips,"already",len(already),"unavailable",unavailable,flush=True)
     return created_forums,created_posts,deleted,archived,edits,keep,skips,unavailable
 
+
+# Public Noctavia access. The existing server-wide verified role is selected
+# explicitly by authorized staff. Never change a guild role or category.
+PUBLIC_NOCTAVIA_KEYS=frozenset((
+    "royal-library","bestiary-field-guide","races-and-species","character-guide",
+    "character-dossiers","royal-registry","plotting-and-connections",
+    "guilds-and-organizations","chronicles","discover-noctavia","noctavia-rosters",
+    "noctavia-npc-encounters","the-capital","capital-streets","inn-and-tavern",
+    "forest-of-ostrahn","vauclaire-basin","lake-orsanne","dravennic-range",
+    "coast-of-merault","the-borderlands",
+))
+PUBLIC_RP_GROUPS=frozenset(("the-capital","forest-of-ostrahn","vauclaire-basin",
+    "lake-orsanne","dravennic-range","coast-of-merault","the-borderlands"))
+ACCESS_VIEW=discord.Permissions(view_channel=True).value
+ACCESS_READ=discord.Permissions(read_message_history=True).value
+ACCESS_WRITE=discord.Permissions(send_messages=True,send_messages_in_threads=True,
+    create_public_threads=True,create_private_threads=True).value
+
+def access_effective(row,role,default):
+    perms=default.permissions.value|role.permissions.value
+    if perms&discord.Permissions(administrator=True).value:
+        return discord.Permissions.all().value
+    acl={int(o["id"]):o for o in row.get("permission_overwrites",[]) if int(o["type"])==0}
+    for rid in dict.fromkeys((default.id,role.id)):
+        o=acl.get(rid,{})
+        perms=(perms&~int(o.get("deny",0)))|int(o.get("allow",0))
+    return perms
+
+async def access_context(g,client,W):
+    if g.id!=P.DESTINATION:raise P.ProtectedResource("wrong server")
+    raw=await g._state.http.get_all_guild_channels(g.id)
+    roles=await g.fetch_roles()
+    registry,data=await signed_noctavia(g,client,W,raw)
+    if not registry.complete:raise P.ProtectedResource("Noctavia import incomplete")
+    rolemap={r.id:r for r in roles}
+    default=rolemap[g.id]
+    live={int(c["id"]):c for c in raw}
+    access_id=data["role_ids"].get("Noctavia · Access")
+    access_role=rolemap.get(access_id)
+    if not access_role or registry.owned.get(access_id,{}).get("kind")!="role":
+        raise P.ProtectedResource("Noctavia access role unavailable")
+    public={};restricted={};seen=set()
+    for key,cid in sorted(data["channel_ids"].items()):
+        row=live.get(cid);rec=registry.owned.get(cid)
+        if not row or cid in seen or row.get("type") not in (0,15):continue
+        parent=int(row.get("parent_id") or 0)
+        kind="channel" if row["type"]==0 else "forum"
+        if rec!={"kind":kind,"parent":parent} or cid in registry.protected:continue
+        if registry.owned.get(parent)!={"kind":"category","parent":None} or parent not in live:continue
+        cat=live[parent]["name"]
+        slug=key.removeprefix("rp-forum-").split("--",1)[0] if key.startswith("rp-forum-") else ""
+        candidate=key in PUBLIC_NOCTAVIA_KEYS or slug in PUBLIC_RP_GROUPS
+        allowed=(candidate and not row.get("nsfw",False)
+            and "legacy" not in normalized(cat) and "administration" not in normalized(cat)
+            and access_effective(row,access_role,default)&ACCESS_VIEW)
+        seen.add(cid)
+        (public if allowed else restricted)[cid]=(key,row,cat)
+    return raw,roles,registry,public,restricted,access_role
+
+async def noctavia_access_audit(g,client,W,actor=None):
+    if actor is not None and not await W.A.may_import(g,actor):
+        raise P.ProtectedResource("authorized Equinox staff only")
+    raw,roles,registry,public,restricted,access_role=await access_context(g,client,W)
+    default=next(r for r in roles if r.id==g.id)
+    existing=[r for r in roles if r.id!=g.id and r.id not in registry.owned and not r.managed
+        and not r.permissions.administrator]
+    candidates=[]
+    for r in existing:
+        # Report actual access, without guessing which role signifies rules acceptance.
+        visible=sum(bool(access_effective(row,r,default)&ACCESS_VIEW) for _,row,_ in public.values())
+        candidates.append({"name":r.name,"id":r.id,"visible":visible})
+    names=[r.name for r in roles if r.id in registry.owned]
+    summary={"public":len(public),"restricted":len(restricted),"noctavia_roles":names,
+        "everyone_visible":sum(bool(access_effective(row,default,default)&ACCESS_VIEW)
+            for _,row,_ in public.values()),"existing_roles":candidates,
+        "public_keys":[key for key,_,_ in public.values()],
+        "restricted_keys":[key for key,_,_ in restricted.values()]}
+    print("NOCTAVIA ACCESS AUDIT "+json.dumps(summary,ensure_ascii=False),flush=True)
+    return summary
+
+async def noctavia_access_open(g,client,W,actor,verified_role):
+    if not await W.A.may_import(g,actor):raise P.ProtectedResource("authorized Equinox staff only")
+    raw,roles,registry,public,restricted,access_role=await access_context(g,client,W)
+    rolemap={r.id:r for r in roles};default=rolemap[g.id]
+    role=rolemap.get(verified_role.id)
+    if (role is None or role.id==g.id or role.id in registry.owned or role.managed
+        or role.permissions.administrator or role.id in P.ERRIAD_STAFF):
+        raise P.ProtectedResource("choose the existing ordinary rules-accepted role, not a staff, bot or kingdom role")
+    if not public:raise P.ProtectedResource("no verified public Noctavia channels")
+    updated=[];already=[];skipped=[]
+    for cid,(key,row,cat) in public.items():
+        everyone=access_effective(row,default,default)
+        if everyone&ACCESS_VIEW:
+            skipped.append(key+" (already visible to newcomers; review server gate)")
+            continue
+        perms=access_effective(row,role,default)
+        if perms&ACCESS_VIEW and perms&ACCESS_READ:
+            already.append(key);continue
+        current={int(o["id"]):o for o in row.get("permission_overwrites",[]) if int(o["type"])==0}
+        prior=current.get(role.id,{})
+        allow=int(prior.get("allow",0))|ACCESS_VIEW|ACCESS_READ
+        deny=int(prior.get("deny",0))&~(ACCESS_VIEW|ACCESS_READ)
+        if not perms&ACCESS_VIEW:
+            # New readers get read-only access. Preserve any previously explicit
+            # permission grant, and don't strip writes from existing writers.
+            write_deny=ACCESS_WRITE&~allow
+            unsafe=False
+            for rid,o in current.items():
+                old_role=rolemap.get(rid)
+                if not old_role or old_role.id in (role.id,g.id) or old_role.permissions.administrator:continue
+                effective=access_effective(row,old_role,default)
+                if effective&ACCESS_VIEW and effective&write_deny&~int(o["allow"]):
+                    unsafe=True;break
+            if unsafe:
+                skipped.append(key+" (existing writer permissions need review)");continue
+            deny|=write_deny
+        fresh=await g._state.http.get_all_guild_channels(g.id)
+        current_row=next((c for c in fresh if int(c["id"])==cid),None)
+        if current_row is None or current_row.get("parent_id")!=row.get("parent_id") or acl_fingerprint(current_row.get("permission_overwrites",[]))!=acl_fingerprint(row.get("permission_overwrites",[])):
+            raise P.ProtectedResource("permissions changed during review; rerun before continuing")
+        ch=await client.fetch_channel(cid)
+        if ch.guild.id!=g.id or ch.category_id!=int(row["parent_id"]) or not isinstance(ch,(discord.TextChannel,discord.ForumChannel)):
+            raise P.ProtectedResource("Noctavia channel identity changed")
+        overwrite=discord.PermissionOverwrite.from_pair(discord.Permissions(allow),discord.Permissions(deny))
+        await ch.set_permissions(role,overwrite=overwrite,reason="Approved Noctavia visibility for rules-accepted members; preserve private channels")
+        readback=await client.fetch_channel(cid)
+        target=readback.overwrites_for(role)
+        if target.pair()[0].value!=allow or target.pair()[1].value!=deny:
+            raise P.ProtectedResource("permission readback differed; review before continuing")
+        expected={x for x in acl_fingerprint(row.get("permission_overwrites",[])) if not (x[0]==role.id and x[1]==0)}
+        expected.add((role.id,0,allow,deny))
+        actual={(r.id,0 if isinstance(r,discord.Role) else 1,p.pair()[0].value,p.pair()[1].value)
+                for r,p in readback.overwrites.items()}
+        if actual!=expected:raise P.ProtectedResource("another overwrite changed; review before continuing")
+        updated.append(key)
+    print("NOCTAVIA ACCESS COMPLETE",role.name,role.id,"opened",updated,"already visible",already,"skipped",skipped,flush=True)
+    return updated,already,skipped
+
+async def startup_noctavia_access_audit(client,W):
+    try:
+        g=client.get_guild(P.DESTINATION)
+        if g is not None:await noctavia_access_audit(g,client,W)
+    except Exception as exc:
+        print("NOCTAVIA ACCESS AUDIT STOPPED",type(exc).__name__,str(exc),flush=True)
+
+
 async def register(client,W):
     target=discord.Object(id=P.DESTINATION)
     @app_commands.command(name="erriad-layout-preview",description="Preview Lana's new additive Erriad categories without changing existing channels")
@@ -1939,6 +2085,39 @@ async def register(client,W):
             except Exception as e:
                 print("NOCTAVIA RP FINISH STOPPED",type(e).__name__,str(e),flush=True)
                 await i.followup.send("Cleanup paused: "+str(e)+". Only verified setup-only rooms could have been retired before this pause. Existing writing and protected channels were not intentionally removed; review before retrying.",ephemeral=True)
+
+    @app_commands.command(name="noctavia-access-audit",description="Review Noctavia's actual channel visibility and existing role gates; no writes")
+    @app_commands.default_permissions(manage_messages=True)
+    async def access_audit_command(i:discord.Interaction):
+        if i.guild_id!=P.DESTINATION or i.guild is None:return await i.response.send_message("Wrong server.",ephemeral=True)
+        await i.response.defer(ephemeral=True,thinking=True)
+        try:
+            report=await noctavia_access_audit(i.guild,client,W,i.user.id)
+            detail=f"**Noctavia access audit — no changes.**\n{report['public']} public channels/forums; {report['restricted']} restricted or review-only channels left untouched. {report['everyone_visible']} public channels visible without any role."
+            detail+="\nExisting roles and current public channel visibility:\n"+"\n".join(f"• {r['name']}: {r['visible']}/{report['public']}" for r in report["existing_roles"])
+            await i.followup.send(detail[:1800]+"\nUse /noctavia-open-access with the existing rules-accepted role.",file=discord.File(io.BytesIO(json.dumps(report,indent=2,ensure_ascii=False).encode()),filename="Noctavia-Access-Audit.json"),ephemeral=True)
+        except Exception as exc:
+            await i.followup.send("Audit stopped: "+str(exc)+". No writes.",ephemeral=True)
+
+    @app_commands.command(name="noctavia-open-access",description="Allow the existing rules-accepted role to read Noctavia's public channels")
+    @app_commands.describe(verified_role="Select the existing server rules-accepted role (not a Noctavia or staff role)")
+    @app_commands.default_permissions(manage_messages=True)
+    async def access_open_command(i:discord.Interaction,verified_role:discord.Role):
+        if i.guild_id!=P.DESTINATION or i.guild is None:return await i.response.send_message("Wrong server.",ephemeral=True)
+        await i.response.defer(ephemeral=True,thinking=True)
+        if W.LOCK.locked():return await i.followup.send("Another operation is running; retry afterward.",ephemeral=True)
+        async with W.LOCK:
+            try:
+                opened,already,skipped=await noctavia_access_open(i.guild,client,W,i.user.id,verified_role)
+                await i.followup.send(f"**Noctavia visibility updated for {verified_role.name}.** {len(opened)} public channels/forums opened for reading; {len(already)} already visible. Staff/private rooms, existing role assignments, Erriad, and all messages unchanged."+
+                    ("\nNeeds review: "+ "; ".join(skipped) if skipped else ""),ephemeral=True,allowed_mentions=discord.AllowedMentions.none())
+            except Exception as exc:
+                print("NOCTAVIA ACCESS OPEN STOPPED",type(exc).__name__,str(exc),flush=True)
+                await i.followup.send("Access update paused: "+str(exc)+". Prior verified updates may be applied; no roles or channels deleted.",ephemeral=True)
+    client.tree.add_command(access_audit_command,guild=target)
+    client.tree.add_command(access_open_command,guild=target)
+    asyncio.create_task(startup_noctavia_access_audit(client,W))
+
     client.tree.add_command(rp_finish_command,guild=target)
     client.tree.add_command(rp_forums_command,guild=target)
     client.tree.add_command(clutter_command,guild=target)
