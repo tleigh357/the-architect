@@ -2614,7 +2614,12 @@ async def simple_noctavia(g,client,W,actor):
             raise P.ProtectedResource("directory move readback differs: "+key)
     # Add application forms and original species artwork to the established posts.
     form_count=await simple_forms(g,client,W)
-    image_count,images_added,image_skips=await simple_species_images(g,client,W)
+    await clean_noctavia_index(g,client,W,actor)
+    try:
+        image_count,images_added,image_skips=await simple_species_images(g,client,W)
+    except (discord.HTTPException,P.ProtectedResource) as exc:
+        image_count=0;images_added=0;image_skips=["Portrait check needs review: "+str(exc)]
+        print("NOCTAVIA PORTRAIT CHECK PAUSED",str(exc),flush=True)
     # Refresh the existing Discover embed, never recreate the channel or duplicate it.
     discover=await client.fetch_channel(SIMPLE_DISCOVER)
     async for m in discover.history(limit=25):
@@ -2636,6 +2641,123 @@ async def simple_noctavia(g,client,W,actor):
     print("NOCTAVIA SIMPLE COMPLETE",forums,"archived",archived,"history preserved",preserved,
         "forms",form_count,"species portraits",image_count,"navigation",len(changed),"review",skips+image_skips+nav_skips,flush=True)
     return forums,archived,preserved,form_count,image_count,images_added,len(changed),skips+image_skips+nav_skips
+
+
+
+# A standalone library-index refresh. It deliberately depends on live
+# destinations, not deleted/archived location IDs, portraits, or the prior
+# import receipt. Only the Architect's original library index is edited.
+CLEAN_DIRECTORY=(
+    ("Start here",(
+        ("Discover Noctavia",1583501784087793830,"discover-noctavia"),
+        ("Character guide",1583305259718156349,"character-guide"),
+        ("Applications",1583305270056984656,"character-applications"),
+        ("Rosters",1583501795043311829,"rosters"))),
+    ("Field guide",(
+        ("Species & races",1583476725432713367,"races-and-species"),
+        ("Bestiary",1583303228831961209,"bestiary-field-guide"),
+        ("Noble houses",1583918522785071124,"noble-houses"),
+        ("Guilds & organizations",1583305763772956672,"guilds-and-organizations"))),
+    ("Inhabitants",(
+        ("Character profiles",1583305503289905272,"character-dossiers"),
+        ("Royal positions",1583305515956572173,"royal-registry"),
+        ("Plotting & connections",1583305525934686360,"plotting-and-connections"))),
+    ("Kingdom roleplay",(
+        ("Royal Palace",1583918789333090386,"royal-palace"),
+        ("High Sanctum",1583919042576781456,"high-sanctum"),
+        ("Royal Guard",1583502034869686462,"royal-guard"),
+        ("Noble Society",1583501815692001481,"noble-society"),
+        ("The Capital",1583502065295163422,"the-capital"),
+        ("Forest of Ostrahn",1583502102179750059,"forest-of-ostrahn"),
+        ("Vauclaire Basin",1583502123100807208,"vauclaire-basin"),
+        ("Lake Orsanne",1583502143799820439,"lake-orsanne"),
+        ("Dravennic Range",1583502298443812884,"dravennic-range"),
+        ("Coast of Merault",1583502319251751132,"coast-of-merault"),
+        ("The Borderlands",1583502337933185155,"the-borderlands"),
+        ("Behind the Veil",1583919290116079636,"behind-the-veil"),
+        ("NPC encounters",1583501805696983140,"npc-encounters"))),
+    ("Chronicles",(
+        ("Read the chronicles",1583329751450263616,"chronicles"),
+        ("Submit a story or event",1583329756974161981,"chronicle-submissions"))),
+)
+async def clean_noctavia_index(g,client,W,actor):
+    if g.id!=P.DESTINATION or not await W.A.may_import(g,actor):
+        raise P.ProtectedResource("authorized Equinox staff only")
+    roles=await g.fetch_roles();rolemap={r.id:r for r in roles};default=rolemap[g.id]
+    verified=rolemap.get(VERIFIED_ACCESS_ROLE)
+    if not verified or verified.name!="Verified" or verified.managed:
+        raise P.ProtectedResource("existing Verified role unavailable")
+    raw=await g._state.http.get_all_guild_channels(g.id);live={int(c["id"]):c for c in raw}
+    librow=live.get(NAV_LIBRARY)
+    if not librow or librow.get("type")!=15 or access_channel_key(librow["name"])!="royal-library":
+        raise P.ProtectedResource("original Royal Library unavailable")
+    original_parent=live.get(int(librow.get("parent_id") or 0))
+    if not original_parent or "noctavia" not in normalized(original_parent["name"]) or not access_effective(librow,verified,default)&ACCESS_VIEW:
+        raise P.ProtectedResource("library visibility or category changed")
+    forum=await client.fetch_channel(NAV_LIBRARY)
+    if not isinstance(forum,discord.ForumChannel) or forum.guild.id!=g.id:
+        raise P.ProtectedResource("library identity differs")
+    posts=await simple_forum_posts(g,forum)
+    matches=[t for t in posts.values() if post_title_key(t.name)==post_title_key("Start here · Library index")]
+    if len(matches)!=1:raise P.ProtectedResource("original library index missing or ambiguous")
+    t=matches[0];m=await t.fetch_message(t.id)
+    if m.author.id!=client.user.id or m.channel.id!=t.id or len(m.embeds)!=1 or "In Tenebris, Aeternitas" not in (m.embeds[0].footer.text or ""):
+        raise P.ProtectedResource("index is not the original Architect reference")
+    def link(label,cid):
+        return f"[{label}](https://discord.com/channels/{g.id}/{cid})"
+    # Preserve and verify all ten real manuscript threads before touching the
+    # index. A partial library never silently loses a volume from its directory.
+    volumes=[]
+    for key,vol in W.lib.VOLUMES.items():
+        title=key+" · "+vol[0]
+        candidates=[p for p in posts.values() if post_title_key(p.name)==post_title_key(title)]
+        if len(candidates)!=1:
+            raise P.ProtectedResource("volume unavailable or ambiguous: "+title)
+        book=candidates[0];starter=await book.fetch_message(book.id)
+        if starter.author.id!=client.user.id or book.parent_id!=forum.id or not starter.embeds:
+            raise P.ProtectedResource("volume reference identity differs: "+title)
+        volumes.append(f"**{key}** · "+link(vol[0],book.id))
+    if len(volumes)!=10:raise P.ProtectedResource("ten-volume index not verified")
+    sections={};skipped=[]
+    for section,items in CLEAN_DIRECTORY:
+        links=[]
+        for label,cid,key in items:
+            row=live.get(cid)
+            parent=live.get(int(row.get("parent_id") or 0)) if row else None
+            if (not row or row.get("type") not in (0,15) or access_channel_key(row["name"])!=key
+                or not parent or (not "noctavia" in normalized(parent["name"])) or "legacy" in normalized(parent["name"])
+                or "administration" in normalized(parent["name"]) or row.get("nsfw",False)
+                or not access_effective(row,verified,default)&ACCESS_VIEW):
+                skipped.append(label);continue
+            links.append(link(label,cid))
+        if links:sections[section]=" · ".join(links)
+    if not sections.get("Start here") or not sections.get("Field guide") or not sections.get("Kingdom roleplay"):
+        raise P.ProtectedResource("public navigation destinations unavailable")
+    old=m.embeds[0]
+    e=old.copy()
+    e.clear_fields()
+    e.title="♛  The Royal Library of Noctavia"
+    e.description="*In Tenebris, Aeternitas*\n\nBegin with the short reference in each volume. The complete manuscript is attached in its post. Proposed details are not canon until approved."
+    e.add_field(name="Start here",value=sections.pop("Start here"),inline=False)
+    e.add_field(name="The ten volumes",value="\n".join(volumes),inline=False)
+    for section,value in sections.items():
+        if len(value)>1024:
+            # Split long roleplay sections at links, never within a URL.
+            chunks=[];current=""
+            for item in value.split(" · "):
+                next_value=current+" · "+item if current else item
+                if len(next_value)>1024:chunks.append(current);current=item
+                else:current=next_value
+            if current:chunks.append(current)
+            for idx,chunk in enumerate(chunks):e.add_field(name=section if idx==0 else "Outlying locations",value=chunk,inline=False)
+        else:e.add_field(name=section,value=value,inline=False)
+    if len(e)>6000 or len(e.fields)>25:raise P.ProtectedResource("clean index exceeds Discord embed limits")
+    if e.to_dict()!=old.to_dict():
+        back=await simple_edit_reference(client,t,m,e)
+        if [(f.name,f.value) for f in back.embeds[0].fields]!=[(f.name,f.value) for f in e.fields]:
+            raise P.ProtectedResource("index link readback differs")
+    print("NOCTAVIA CLEAN INDEX COMPLETE",t.id,"volumes",len(volumes),"sections",len(e.fields),"skipped",skipped,flush=True)
+    return t.id,len(volumes),sum(1 for _,items in CLEAN_DIRECTORY for label,_,_ in items if label not in skipped),skipped
 
 
 async def register(client,W):
@@ -2837,7 +2959,7 @@ async def register(client,W):
                 print("NOCTAVIA ACCESS OPEN STOPPED",type(exc).__name__,str(exc),flush=True)
                 await i.followup.send("Access update paused: "+str(exc)+". Prior verified updates may be applied; no roles or channels deleted.",ephemeral=True)
 
-    @app_commands.command(name="noctavia-fix-links",description="Replace inaccessible legacy roleplay references with current Noctavia forum links")
+    @app_commands.command(name="noctavia-fix-links",description="Rebuild the Royal Library index from verified live channels and all ten volumes")
     @app_commands.default_permissions(manage_messages=True)
     async def fix_nav_command(i:discord.Interaction):
         if i.guild_id!=P.DESTINATION or i.guild is None:return await i.response.send_message("Wrong server.",ephemeral=True)
@@ -2845,11 +2967,11 @@ async def register(client,W):
         if W.LOCK.locked():return await i.followup.send("Another operation is running; retry afterward.",ephemeral=True)
         async with W.LOCK:
             try:
-                changed,skips=await repair_noctavia_navigation(i.guild,client,W,i.user.id)
-                await i.followup.send("**Noctavia navigation repaired.** "+str(len(changed))+" bot-authored directory and location embeds updated. 13 obsolete RP references now point to the corresponding current forums; no roles, channels, permissions, manuscripts or player posts changed."+
+                tid,volumes,links,skips=await clean_noctavia_index(i.guild,client,W,i.user.id)
+                await i.followup.send(f"**Royal Library index refreshed.** <#{tid}> — {volumes}/10 manuscript links and {links} current navigation links. Dead/archived room references removed; no channels, roles, permissions, manuscripts or player posts changed."+
                    ("\nNeeds manual review: "+"; ".join(skips) if skips else ""),ephemeral=True)
             except Exception as exc:
-                print("NOCTAVIA NAVIGATION REPAIR STOPPED",type(exc).__name__,str(exc),flush=True)
+                print("NOCTAVIA CLEAN INDEX STOPPED",type(exc).__name__,str(exc),flush=True)
                 await i.followup.send("Navigation repair paused: "+str(exc)+". No channels, roles or player posts removed; prior reference edits may have completed.",ephemeral=True)
     client.tree.add_command(fix_nav_command,guild=target)
 
