@@ -2083,7 +2083,7 @@ def fix_noctavia_mentions(value,replacements):
         value=" · ".join(p for i,p in enumerate(parts) if not (p.startswith("<#") and p.endswith(">") and p in parts[:i]))
     return value
 
-async def repair_noctavia_navigation(g,client,W,actor):
+async def repair_noctavia_navigation(g,client,W,actor,additional=None):
     if g.id!=P.DESTINATION or not await W.A.may_import(g,actor):
         raise P.ProtectedResource("authorized Equinox staff only")
     roles=await g.fetch_roles()
@@ -2110,7 +2110,10 @@ async def repair_noctavia_navigation(g,client,W,actor):
         require(new,NAV_RP_PARENT,key,15)
         replacements[old]=new
     for items in NAV_INDEX_ADDITIONS.values():
-        for cid,parent,key,kind in items:require(cid,parent,key,kind)
+        for cid,parent,key,kind in items:
+            if cid==1583501784087793830 and int(live[cid].get('parent_id') or 0)==NAV_LIBRARY_PARENT:parent=NAV_LIBRARY_PARENT
+            require(cid,parent,key,kind)
+    if additional:replacements.update(additional)
     forum_ids={NAV_LIBRARY,*replacements.values()}
     forums={}
     for cid in forum_ids:
@@ -2231,7 +2234,7 @@ async def audit_equniox_formats(g,client,W,actor=None):
         # Split metadata into one log per channel if a category is too long.
         print("EQUINOX FORMAT CATEGORY "+json.dumps({"category":p["name"],"id":str(pid),"channels":[{"id":x["id"],"name":x["name"],"kind":x["kind"],"verified":x["verified"]} for x in channels]},ensure_ascii=False),flush=True)
         for c in channels:
-            if c["kind"]!=15 or not c["verified"] or access_channel_key(c["name"]) not in ref_samples:continue
+            if c["kind"]!=15 or not c["verified"] or access_channel_key(c["name"]).split("⋮")[-1] not in (ref_samples|{"history-and-lore","gods-and-religion","the-erriadian-way","species-and-races","noble-houses","catalogue","cartography","guilds-and-groups","character-profiles"}):continue
             try:
                 f=await client.fetch_channel(int(c["id"]))
                 if not isinstance(f,discord.ForumChannel) or f.guild.id!=g.id:continue
@@ -2259,6 +2262,381 @@ async def startup_equniox_format_audit(client,W):
         if g:await audit_equniox_formats(g,client,W)
     except Exception as exc:
         print("EQUINOX FORMAT AUDIT STOPPED",type(exc).__name__,str(exc),flush=True)
+
+
+# Equinox's December 19 audited Noctavia layout. All resource IDs are fixed
+# to the observed Noctavia categories, never to Erriad or a foreign guild.
+SIMPLE_FIELD=1583303221408174242
+SIMPLE_CROWN=1583303477105266708
+SIMPLE_INHABITANTS=1583305251799175180
+SIMPLE_RP=1583305779199344681
+SIMPLE_APPLICATIONS=1583305270056984656
+SIMPLE_ROSTERS=1583501795043311829
+SIMPLE_SPECIES=1583476725432713367
+SIMPLE_DISCOVER=1583501784087793830
+SIMPLE_REGISTRY=1583305515956572173
+SIMPLE_BESTIARY=1583303228831961209
+SIMPLE_GROUPS=(
+    ("noble-houses","✦・ɴᴏʙʟᴇ-ʜᴏᴜꜱᴇꜱ","Ancient Houses",SIMPLE_FIELD,True,(
+        (1583304743999119487,"house-dauvren","House D’Auvren"),
+        (1583304751355797545,"house-vardonne","House Vardonne"),
+        (1583304766262616184,"house-draust","House Draust"),
+        (1583304999231033344,"house-bellecour","House Bellecour"),
+        (1583305009204826133,"house-mornavec","House Mornavec"),
+        (1583305021783539732,"house-ordelain","House Ordelain"))),
+    ("royal-palace","✦・ʀᴏʏᴀʟ-ᴘᴀʟᴀᴄᴇ","Royal Palace",SIMPLE_RP,False,(
+        (1583303487901540402,"throne-room","Throne Room"),
+        (1583303716004433932,"royal-ballroom","Royal Ballroom"),
+        (1583303725487886417,"council-chamber","Council Chamber"),
+        (1583303741983948882,"diplomatic-chambers","Diplomatic Chambers"))),
+    ("high-sanctum","✦・ʜɪɢʜ-ꜱᴀɴᴄᴛᴜᴍ","High Sanctum",SIMPLE_RP,False,(
+        (1583303985664761926,"cathedral-and-temples","Cathedral & Temples"),
+        (1583303995953389690,"clerical-council","Clerical Council"),
+        (1583304228804501724,"the-inquisition","The Inquisition"))),
+    ("behind-the-veil","✦・ʙᴇʜɪɴᴅ-ᴛʜᴇ-ᴠᴇɪʟ","Behind the Veil",SIMPLE_RP,False,(
+        (1583329518091903108,"velvet-parlour","Velvet Parlour"),
+        (1583329524563574826,"velvet-salons","Velvet Salons"),
+        (1583329728905871500,"the-whisper-market","The Whisper Market"))),
+)
+SIMPLE_FORM_LABELS={
+    "character":"Character application","royal":"Royal position","house":"Noble house position",
+    "clergy":"High Sanctum position","guard":"Royal Guard position"
+}
+SIMPLE_FORM_BUTTONS={"character":"Apply for a character","royal":"Apply for a royal spot",
+    "house":"Apply to a noble house","clergy":"Apply to the Sanctum","guard":"Apply to the Guard"}
+SIMPLE_MARK="Noctavia • Public application • Pending staff review"
+SIMPLE_REASON="Approved Noctavia consolidation; preserve all existing writing and role permissions"
+
+class NoctaviaApplicationModal(discord.ui.Modal):
+    def __init__(self,kind):
+        super().__init__(title=SIMPLE_FORM_LABELS[kind],timeout=300)
+        self.kind=kind
+        self.name=discord.ui.TextInput(label="Character name",max_length=100)
+        self.details=discord.ui.TextInput(label="Species, age & character pronouns",max_length=200)
+        self.position=discord.ui.TextInput(label="Desired title, position or organization",placeholder="For a general character, simply enter Citizen.",max_length=160)
+        self.summary=discord.ui.TextInput(label="Character concept and relevant history",style=discord.TextStyle.paragraph,max_length=1000)
+        self.sheet=discord.ui.TextInput(label="Character profile or sheet link / notes",style=discord.TextStyle.paragraph,max_length=1000,required=False)
+        for component in (self.name,self.details,self.position,self.summary,self.sheet):self.add_item(component)
+    async def on_submit(self,i):
+        await i.response.defer(ephemeral=True,thinking=True)
+        try:
+            if i.guild_id!=P.DESTINATION or not isinstance(i.user,discord.Member):
+                raise P.ProtectedResource("Equinox members only")
+            if VERIFIED_ACCESS_ROLE not in {r.id for r in i.user.roles} and not i.user.guild_permissions.administrator:
+                raise P.ProtectedResource("Accept the server rules before submitting an application")
+            f=await i.client.fetch_channel(SIMPLE_APPLICATIONS)
+            if not isinstance(f,discord.ForumChannel) or f.guild.id!=P.DESTINATION or f.category_id!=SIMPLE_INHABITANTS:
+                raise P.ProtectedResource("Application forum unavailable; contact staff")
+            if not f.permissions_for(i.user).view_channel:
+                raise P.ProtectedResource("You do not have access to the public application forum")
+            e=discord.Embed(title="♛  "+SIMPLE_FORM_LABELS[self.kind],description="**Pending staff review**\nSubmitting does not reserve a position, approve a character, or grant a title.",color=0x722638)
+            e.add_field(name="Submitted by",value=f"<@{i.user.id}>",inline=False)
+            for label,value in (("Character",self.name.value),("Species, age & pronouns",self.details.value),
+                ("Desired position",self.position.value),("Concept & history",self.summary.value),("Character sheet / notes",self.sheet.value or "Not supplied")):
+                e.add_field(name=label,value=value[:1024],inline=False)
+            e.set_footer(text=SIMPLE_MARK)
+            tags=[t for t in f.available_tags if t.name.casefold() in ("pending","pending review","application")][:1]
+            if f.flags.require_tag and not tags:raise P.ProtectedResource("Staff must select a pending application tag")
+            result=await f.create_thread(name=(SIMPLE_FORM_LABELS[self.kind]+" · "+self.name.value)[:100],
+                embed=e,applied_tags=tags,auto_archive_duration=10080,allowed_mentions=discord.AllowedMentions.none(),
+                reason="Member-submitted public Noctavia application pending staff review")
+            if result.thread.guild.id!=P.DESTINATION or result.thread.parent_id!=SIMPLE_APPLICATIONS:
+                raise P.ProtectedResource("Application destination readback differs")
+            await i.followup.send("Application submitted for staff review: "+result.thread.mention+
+                "\nIt is visible to verified members. Staff will decide whether the requested position is available; no automatic claim was made.",ephemeral=True,allowed_mentions=discord.AllowedMentions.none())
+        except Exception as exc:
+            await i.followup.send("Application was not confirmed: "+str(exc)+". Contact staff before retrying.",ephemeral=True)
+
+class NoctaviaApplicationView(discord.ui.View):
+    def __init__(self,kinds=None):
+        super().__init__(timeout=None)
+        for k in kinds or tuple(SIMPLE_FORM_LABELS):
+            b=discord.ui.Button(label=SIMPLE_FORM_BUTTONS[k],style=discord.ButtonStyle.primary if k=="character" else discord.ButtonStyle.secondary,
+                custom_id="noctavia:public-application:"+k)
+            async def callback(i,kind=k):
+                if i.guild_id!=P.DESTINATION or not isinstance(i.user,discord.Member):
+                    return await i.response.send_message("Equinox members only.",ephemeral=True)
+                if VERIFIED_ACCESS_ROLE not in {r.id for r in i.user.roles} and not i.user.guild_permissions.administrator:
+                    return await i.response.send_message("Accept the server rules before applying.",ephemeral=True)
+                await i.response.send_modal(NoctaviaApplicationModal(kind))
+            b.callback=callback
+            self.add_item(b)
+
+async def simple_forum_posts(g,f):
+    posts={t.id:t for t in await g.active_threads() if t.parent_id==f.id}
+    async for t in f.archived_threads(limit=None):
+        if t.parent_id!=f.id:raise P.ProtectedResource("foreign archived forum post")
+        posts[t.id]=t
+    return posts
+
+async def simple_edit_reference(client,t,m,embed,*,view=None,pin=False,attachments=None):
+    if t.guild.id!=P.DESTINATION or m.author.id!=client.user.id or m.channel.id!=t.id:
+        raise P.ProtectedResource("reference identity changed")
+    fresh=await client.fetch_channel(t.id)
+    if not isinstance(fresh,discord.Thread) or fresh.parent_id!=t.parent_id:raise P.ProtectedResource("thread identity changed")
+    original_archived=fresh.archived;original_locked=fresh.locked
+    try:
+        if original_archived:await fresh.edit(archived=False,reason=SIMPLE_REASON)
+        kwargs={"embed":embed,"allowed_mentions":discord.AllowedMentions.none()}
+        if view is not None:kwargs["view"]=view
+        if attachments is not None:kwargs["attachments"]=attachments
+        await m.edit(**kwargs)
+        result=await t.fetch_message(m.id)
+        if result.embeds[0].title!=embed.title or result.embeds[0].description!=embed.description:
+            raise P.ProtectedResource("reference edit readback differs")
+        if pin:
+            try:await fresh.edit(pinned=True,reason="Keep the application form easy to find")
+            except (discord.HTTPException,TypeError):print("NOCTAVIA FORM PIN UNAVAILABLE",t.name,flush=True)
+        return result
+    finally:
+        if original_archived and not pin:
+            await fresh.edit(archived=True,locked=original_locked,reason="Restore original archive status")
+
+def simple_member_form_note(kinds):
+    return "\n\n**Apply for a position**\nUse the button below to open a short form. Your submission will appear in <#"+str(SIMPLE_APPLICATIONS)+">, visible to verified members, for staff review. A submission does not reserve or award a position."
+
+async def simple_forms(g,client,W):
+    notes=0
+    app=await client.fetch_channel(SIMPLE_APPLICATIONS);rosters=await client.fetch_channel(SIMPLE_ROSTERS)
+    if not isinstance(app,discord.ForumChannel) or app.guild.id!=g.id or app.category_id!=SIMPLE_INHABITANTS:
+        raise P.ProtectedResource("application forum identity differs")
+    if not isinstance(rosters,discord.ForumChannel) or rosters.guild.id!=g.id or rosters.category_id!=SIMPLE_INHABITANTS:
+        raise P.ProtectedResource("roster forum identity differs")
+    targets=(
+        (app,{"Start here · Character application template":tuple(SIMPLE_FORM_LABELS)}),
+        (rosters,{"Character Directory":("character",),"Royal Family & Available Positions":("royal",),
+            "Ancient Houses":("house",),"High Sanctum & Clergy":("clergy",),"Royal Guard":("guard",)})
+    )
+    for f,mapping in targets:
+        posts=await simple_forum_posts(g,f)
+        for title,kinds in mapping.items():
+            found=[t for t in posts.values() if post_title_key(t.name)==post_title_key(title)]
+            if len(found)!=1:raise P.ProtectedResource("reference form target missing or ambiguous: "+title)
+            t=found[0];m=await t.fetch_message(t.id)
+            if m.author.id!=client.user.id or len(m.embeds)!=1:raise P.ProtectedResource("form target is not a bot reference")
+            e=m.embeds[0].copy()
+            if "**Apply for a position**" not in (e.description or ""):
+                e.description=(e.description or "")+simple_member_form_note(kinds)
+            if len(e.description)>4096:raise P.ProtectedResource("existing form too long; review manually")
+            await simple_edit_reference(client,t,m,e,view=NoctaviaApplicationView(kinds),pin=(f.id==app.id))
+            notes+=1
+    # The existing royal slot register holds the live availability list. Add
+    # one clear button without replacing any slot or claim message.
+    registry=await client.fetch_channel(SIMPLE_REGISTRY)
+    if not isinstance(registry,discord.TextChannel) or registry.guild.id!=g.id or registry.category_id not in (SIMPLE_CROWN,SIMPLE_INHABITANTS):
+        raise P.ProtectedResource("royal register identity differs")
+    title="♛  Apply for a Royal Dignity"
+    existing=[]
+    async for m in registry.history(limit=35):
+        if m.author.id==client.user.id and len(m.embeds)==1 and m.embeds[0].title==title:existing.append(m)
+    if len(existing)>1:raise P.ProtectedResource("duplicate royal application button")
+    e=W.guide_embed(title,"The Sacred Twelve have a fixed number of offices. Read the current availability above; submit a request for staff approval. "+simple_member_form_note(("royal",)))
+    if existing:
+        await existing[0].edit(embed=e,view=NoctaviaApplicationView(("royal",)),allowed_mentions=discord.AllowedMentions.none())
+    else:
+        m=await registry.send(embed=e,view=NoctaviaApplicationView(("royal",)),allowed_mentions=discord.AllowedMentions.none())
+        try:await m.pin(reason="Keep the existing royal application form visible")
+        except discord.HTTPException:pass
+    return notes+1
+
+async def simple_species_images(g,client,W):
+    f=await client.fetch_channel(SIMPLE_SPECIES)
+    if not isinstance(f,discord.ForumChannel) or f.guild.id!=g.id or f.category_id!=SIMPLE_FIELD:
+        raise P.ProtectedResource("species guide identity differs")
+    art_data=json.loads(Path(__file__).with_name("species_art.json").read_text(encoding="utf-8"))
+    posts=await simple_forum_posts(g,f);verified=0;added=0;skips=[]
+    for title,heading,_ in SPECIES_POSTS:
+        if title.startswith("Start here"):continue
+        candidates=[t for t in posts.values() if post_title_key(t.name)==post_title_key(title)]
+        if len(candidates)!=1:skips.append(title);continue
+        t=candidates[0];m=await t.fetch_message(t.id)
+        if m.author.id!=client.user.id or len(m.embeds)!=1 or m.embeds[0].title!="❦  "+heading:
+            skips.append(title);continue
+        e=m.embeds[0].copy()
+        if e.image.url or e.thumbnail.url:
+            verified+=1;continue
+        data=base64.b64decode(art_data[title],validate=True)
+        if not data.startswith(b"\xff\xd8\xff") or len(data)>500_000:raise P.ProtectedResource("original species portrait validation failed")
+        filename="noctavia-"+title.lower().replace(" ","-")+".jpg"
+        current=list(m.attachments)
+        if not any(a.filename==filename for a in current):
+            current.append(discord.File(io.BytesIO(data),filename=filename))
+        e.set_image(url="attachment://"+filename)
+        back=await simple_edit_reference(client,t,m,e,attachments=current)
+        if not any(a.filename==filename for a in back.attachments):
+            raise P.ProtectedResource("species image attachment not verified: "+title)
+        added+=1;verified+=1
+    print("NOCTAVIA SPECIES STARTERS",verified,"added",added,"review",skips,flush=True)
+    return verified,added,skips
+
+async def simple_noctavia(g,client,W,actor):
+    if g.id!=P.DESTINATION or not await W.A.may_import(g,actor):
+        raise P.ProtectedResource("authorized Equinox staff only")
+    roles=await g.fetch_roles();rm={r.id:r for r in roles}
+    verified=rm.get(VERIFIED_ACCESS_ROLE);unverified=rm.get(UNVERIFIED_ACCESS_ROLE);default=rm[g.id]
+    if not verified or verified.name!="Verified" or not unverified or unverified.name!="Unverified":
+        raise P.ProtectedResource("existing verification roles unavailable; no new roles were created")
+    async def snapshot():
+        return {int(c["id"]):c for c in await g._state.http.get_all_guild_channels(g.id)}
+    live=await snapshot()
+    for pid,title in ((SIMPLE_FIELD,"Field Guide"),(SIMPLE_CROWN,"Sacred Crown"),
+                       (SIMPLE_RP,"Kingdom RP"),(SIMPLE_INHABITANTS,"Inhabitants"),
+                       (NAV_LIBRARY_PARENT,"Royal Library"),(NAV_LEGACY_PARENT,"Legacy RP")):
+        row=live.get(pid)
+        if not row or row.get("type")!=4 or normalized(row["name"])!=normalized("☾ ɴᴏᴄᴛᴀᴠɪᴀ | "+title):
+            raise P.ProtectedResource("audited Noctavia category changed: "+title)
+    archive=await client.fetch_channel(NAV_LEGACY_PARENT)
+    if not isinstance(archive,discord.CategoryChannel) or archive.guild.id!=g.id or access_effective(live[NAV_LEGACY_PARENT],verified,default)&ACCESS_VIEW:
+        raise P.ProtectedResource("legacy category is not staff-restricted")
+    marker="Noctavia • Current directory • "
+    new_links={};forums=[];preserved=[];archived=[];skips=[]
+    for slug,name,title,dest,reference,items in SIMPLE_GROUPS:
+        live=await snapshot()
+        parent=await client.fetch_channel(dest)
+        sources=[]
+        for cid,key,label in items:
+            row=live.get(cid)
+            origin=SIMPLE_RP if slug=="behind-the-veil" else SIMPLE_CROWN
+            if not row or row.get("type")!=0 or int(row.get("parent_id") or 0) not in (origin,NAV_LEGACY_PARENT) or access_channel_key(row["name"])!=key or row.get("nsfw",False):
+                raise P.ProtectedResource("audited source location changed: "+key)
+            sources.append((row,key,label))
+        active_sources=[row for row,_,_ in sources if int(row["parent_id"])!=NAV_LEGACY_PARENT]
+        matching=[c for c in live.values() if c.get("type")==15 and int(c.get("parent_id") or 0)==dest and access_channel_key(c["name"])==slug]
+        if len(matching)>1:raise P.ProtectedResource("duplicate forum: "+title)
+        if matching:
+            row=matching[0]
+            if not (row.get("topic") or "").startswith(marker+slug+" · "):
+                raise P.ProtectedResource("existing forum not created by this layout repair: "+title)
+            forum=await client.fetch_channel(int(row["id"]))
+        else:
+            if not active_sources:raise P.ProtectedResource("no active source rooms for "+title)
+            if not reference and len({tuple(acl_fingerprint(row.get("permission_overwrites",[]))) for row in active_sources})!=1:
+                skips.append(title+" (differing permissions; existing rooms preserved)")
+                continue
+            base=live[SIMPLE_BESTIARY] if reference else active_sources[0]
+            if (not access_effective(base,verified,default)&ACCESS_VIEW or access_effective(base,unverified,default)&ACCESS_VIEW):
+                skips.append(title+" (rules gate differs; no new forum)")
+                continue
+            ow=await resolve_overwrites(g,base.get("permission_overwrites",[]))
+            if reference:
+                ow[verified]=discord.PermissionOverwrite(view_channel=True,read_message_history=True,
+                    send_messages=False,send_messages_in_threads=False,create_public_threads=False,create_private_threads=False)
+            topic=marker+slug+" · "+("Read the individual house records and apply for a position. All appointments require staff approval." if reference else "Open a scene post and identify your location and participants.")
+            forum=await g.create_forum(name=name,category=parent,topic=topic,overwrites=ow,
+               nsfw=False,default_layout=discord.ForumLayoutType.list_view,reason=SIMPLE_REASON)
+            print("NOCTAVIA SIMPLE FORUM CREATED",forum.id,title,flush=True)
+        if not isinstance(forum,discord.ForumChannel) or forum.guild.id!=g.id or forum.category_id!=dest:
+            raise P.ProtectedResource("created forum identity differs")
+        live=await snapshot();frow=live.get(forum.id)
+        if not frow or not access_effective(frow,verified,default)&ACCESS_VIEW or access_effective(frow,unverified,default)&ACCESS_VIEW:
+            raise P.ProtectedResource("new forum visibility not verified")
+        posts=await simple_forum_posts(g,forum)
+        for row,key,label in sources:
+            found=[t for t in posts.values() if post_title_key(t.name)==post_title_key(label)]
+            if len(found)>1:raise P.ProtectedResource("duplicate location post: "+label)
+            if found:
+                starter=await found[0].fetch_message(found[0].id)
+                if starter.author.id!=client.user.id or not starter.embeds or starter.embeds[0].title!="❦  "+label:
+                    raise P.ProtectedResource("existing post identity differs: "+label)
+            else:
+                location=(row.get("topic") or "").strip() or next((values[key] for values in W.A.locations.LOCATIONS.values() if key in values),"Noctavian location.")
+                body=location+"\n\n"+("**House registry**\nFamily history and titles develop through staff-approved lore. Consult <#"+str(SIMPLE_REGISTRY)+"> for the fixed royal dignities. House membership is not automatically granted."+simple_member_form_note(("house",)) if reference else "**Roleplay**\nCreate a new scene post in this forum. Name the location and participants; respect character agency and server rules.")
+                e=W.guide_embed("❦  "+label,body)
+                kwargs={"view":NoctaviaApplicationView(("house",))} if reference else {}
+                result=await forum.create_thread(name=label,embed=e,auto_archive_duration=10080,allowed_mentions=discord.AllowedMentions.none(),reason=SIMPLE_REASON,**kwargs)
+                if result.thread.parent_id!=forum.id or result.message.author.id!=client.user.id:
+                    raise P.ProtectedResource("new guide identity differs")
+                posts[result.thread.id]=result.thread
+                print("NOCTAVIA SIMPLE GUIDE",forum.id,result.thread.id,label,flush=True)
+            new_links[int(row["id"])]=forum.id
+        # All replacement guides are verified before touching original rooms.
+        for row,key,label in sources:
+            cid=int(row["id"])
+            if int(row["parent_id"])==NAV_LEGACY_PARENT:continue
+            ch=await client.fetch_channel(cid)
+            if not isinstance(ch,discord.TextChannel) or ch.guild.id!=g.id or ch.category_id!=int(row["parent_id"]):
+                raise P.ProtectedResource("location changed before archival")
+            setup_only=True;count=0
+            # Anything beyond the small original location headers is treated
+            # as real history, including unknown bot-authored lore.
+            topic=(row.get("topic") or "").strip()
+            async for m in ch.history(limit=4):
+                count+=1
+                known_header=bool(topic and all(topic in (e.description or "") for e in m.embeds))
+                if (m.author.id!=client.user.id or m.attachments or not m.embeds or count>3
+                    or (not known_header and not any("Write directly here" in (e.description or "") for e in m.embeds))):
+                    setup_only=False;break
+            if setup_only:
+                if any(t.parent_id==cid for t in await g.active_threads()):setup_only=False
+                else:
+                    try:
+                        async for _ in ch.archived_threads(limit=1):
+                            setup_only=False;break
+                    except discord.HTTPException:setup_only=False
+            if setup_only:
+                try:
+                    async for _ in ch.archived_threads(limit=1,private=True):
+                        setup_only=False;break
+                except discord.HTTPException:setup_only=False
+            # Only empty/setup-only rooms inherit the existing private archive
+            # permissions. Real writing stays accessible under its original ACL.
+            print("NOCTAVIA SIMPLE ARCHIVE PROPOSED",cid,key,"setup_only",setup_only,
+                "original_acl",json.dumps(row.get("permission_overwrites",[])),flush=True)
+            before=await snapshot()
+            if not before.get(cid) or acl_fingerprint(before[cid].get("permission_overwrites",[]))!=acl_fingerprint(row.get("permission_overwrites",[])):
+                raise P.ProtectedResource("source permissions changed: "+key)
+            await ch.edit(category=archive,sync_permissions=setup_only,reason=SIMPLE_REASON)
+            after=await snapshot();back=after.get(cid)
+            if not back or int(back.get("parent_id") or 0)!=NAV_LEGACY_PARENT:
+                raise P.ProtectedResource("archive move readback failed: "+key)
+            if not setup_only and acl_fingerprint(back.get("permission_overwrites",[]))!=acl_fingerprint(row.get("permission_overwrites",[])):
+                raise P.ProtectedResource("historical room permissions changed unexpectedly")
+            if setup_only and access_effective(back,verified,default)&ACCESS_VIEW:
+                raise P.ProtectedResource("setup-only archived room remains visible; review")
+            (archived if setup_only else preserved).append(key)
+        forums.append((title,forum.id))
+    # Align public navigation with Erriad: one library landing page, a
+    # character/position hub, field guides and regional RP. Keep the original
+    # channel IDs, content, and exact permission overwrites.
+    for cid,old,dest,key in ((SIMPLE_DISCOVER,SIMPLE_INHABITANTS,NAV_LIBRARY_PARENT,"discover-noctavia"),
+                            (SIMPLE_REGISTRY,SIMPLE_CROWN,SIMPLE_INHABITANTS,"royal-registry"),
+                            (1583303966777806972,SIMPLE_CROWN,SIMPLE_RP,"private-residences")):
+        live=await snapshot();row=live.get(cid)
+        if not row or row.get("type")!=0 or access_channel_key(row["name"])!=key:
+            raise P.ProtectedResource("directory channel identity changed: "+key)
+        pid=int(row.get("parent_id") or 0)
+        if pid==dest:continue
+        if pid!=old:raise P.ProtectedResource("directory channel has unexpected parent: "+key)
+        ch=await client.fetch_channel(cid);parent=await client.fetch_channel(dest)
+        await ch.edit(category=parent,sync_permissions=False,reason=SIMPLE_REASON)
+        back=(await snapshot()).get(cid)
+        if not back or int(back.get("parent_id") or 0)!=dest or acl_fingerprint(back.get("permission_overwrites",[]))!=acl_fingerprint(row.get("permission_overwrites",[])):
+            raise P.ProtectedResource("directory move readback differs: "+key)
+    # Add application forms and original species artwork to the established posts.
+    form_count=await simple_forms(g,client,W)
+    image_count,images_added,image_skips=await simple_species_images(g,client,W)
+    # Refresh the existing Discover embed, never recreate the channel or duplicate it.
+    discover=await client.fetch_channel(SIMPLE_DISCOVER)
+    async for m in discover.history(limit=25):
+        if m.author.id!=client.user.id or len(m.embeds)!=1 or m.embeds[0].title!="☾  Discover Noctavia":continue
+        e=m.embeds[0].copy()
+        old=e.description or ""
+        updated=fix_noctavia_mentions(old,new_links)
+        missing=[f"• {title} — <#{fid}>" for title,fid in forums if f"<#{fid}>" not in updated]
+        if missing:updated+="\n\n**Court and house directories**\n"+"\n".join(missing)
+        updated=updated.replace("Existing location histories are preserved; the new location guides link back to them. Private scenes keep their existing permissions.",
+            "Earlier writing is preserved in Legacy RP; rooms with player writing retain their original access. Use current forums for new scenes.")
+        if "<#"+str(SIMPLE_APPLICATIONS)+">" not in updated:updated+="\n\n**Apply for a position**\n<#"+str(SIMPLE_APPLICATIONS)+">"
+        if updated!=old:
+            if len(updated)>4096:raise P.ProtectedResource("Discover directory exceeds embed limit")
+            e.description=updated
+            await m.edit(embed=e,allowed_mentions=discord.AllowedMentions.none())
+        break
+    changed,nav_skips=await repair_noctavia_navigation(g,client,W,actor,additional=new_links)
+    print("NOCTAVIA SIMPLE COMPLETE",forums,"archived",archived,"history preserved",preserved,
+        "forms",form_count,"species portraits",image_count,"navigation",len(changed),"review",skips+image_skips+nav_skips,flush=True)
+    return forums,archived,preserved,form_count,image_count,images_added,len(changed),skips+image_skips+nav_skips
+
 
 async def register(client,W):
     target=discord.Object(id=P.DESTINATION)
@@ -2474,6 +2852,26 @@ async def register(client,W):
                 print("NOCTAVIA NAVIGATION REPAIR STOPPED",type(exc).__name__,str(exc),flush=True)
                 await i.followup.send("Navigation repair paused: "+str(exc)+". No channels, roles or player posts removed; prior reference edits may have completed.",ephemeral=True)
     client.tree.add_command(fix_nav_command,guild=target)
+
+    @app_commands.command(name="noctavia-simplify",description="Organize Noctavia like Erriad, preserve lore, create public application forms and update navigation")
+    @app_commands.default_permissions(manage_messages=True)
+    async def simplify_command(i:discord.Interaction):
+        if i.guild_id!=P.DESTINATION or i.guild is None:return await i.response.send_message("Wrong server.",ephemeral=True)
+        await i.response.defer(ephemeral=True,thinking=True)
+        if W.LOCK.locked():return await i.followup.send("Another operation is running; retry afterward.",ephemeral=True)
+        async with W.LOCK:
+            try:
+                f,a,p,forms,images,added,n,skips=await simple_noctavia(i.guild,client,W,i.user.id)
+                summary="**Noctavia reorganized.**\n"+ "\n".join(f"• {name}: <#{rid}>" for name,rid in f)
+                summary+=f"\n{len(a)} setup-only rooms in the private Legacy archive; {len(p)} rooms with writing or extra lore preserved with original access. {forms} application guides with working buttons. {images} species starters with portraits ({added} newly attached). {n} navigation references refreshed. No roles, player messages or lore deleted. Erriad untouched."
+                if skips:summary+="\nNeeds review: "+"; ".join(skips)
+                await i.followup.send(summary[:1950],ephemeral=True,allowed_mentions=discord.AllowedMentions.none())
+            except Exception as exc:
+                print("NOCTAVIA SIMPLE STOPPED",type(exc).__name__,str(exc),flush=True)
+                await i.followup.send("Noctavia simplification paused: "+str(exc)+". Any completed forums or archived rooms remain intact; no writing or roles were deleted.",ephemeral=True)
+    client.tree.add_command(simplify_command,guild=target)
+    client.add_view(NoctaviaApplicationView())
+
 
     client.tree.add_command(access_audit_command,guild=target)
     client.tree.add_command(access_open_command,guild=target)
