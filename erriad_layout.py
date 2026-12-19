@@ -2760,6 +2760,263 @@ async def clean_noctavia_index(g,client,W,actor):
     return t.id,len(volumes),sum(1 for _,items in CLEAN_DIRECTORY for label,_,_ in items if label not in skipped),skipped
 
 
+
+# Verify every Discord navigation reference in the Architect's public Noctavia
+# setup messages. Never read private RP threads or modify member-authored prose.
+import re
+LINK_RE=re.compile(r"<#(?P<mention>\d{17,20})>|https?://(?:www\.)?discord(?:app)?\.com/channels/(?P<guild>\d{17,20})/(?P<channel>\d{17,20})(?:/(?P<message>\d{17,20}))?",re.IGNORECASE)
+LEGACY_LINK_GUIDES={
+    1583304247385137277:(1583502049180524565,1583502034869686462,"Guard Barracks"),
+    1583304480710074418:(1583502057296498729,1583502034869686462,"Military Council"),
+    1583304508669300887:(1583501825007419483,1583501815692001481,"Noble Parlour"),
+    1583304735002460352:(1583501831269785693,1583501815692001481,"Noble Assembly"),
+    1583329401448177675:(1583502081577189467,1583502065295163422,"The Capital"),
+    1583329407324389529:(1583502088544198757,1583502065295163422,"Capital Streets & Markets"),
+    1583329413469311086:(1583502094894366851,1583502065295163422,"Inns & Taverns"),
+    1583329474706145380:(1583502112745328692,1583502102179750059,"Forest of Ostrahn"),
+    1583329482671001753:(1583502134459105462,1583502123100807208,"Vauclaire Basin"),
+    1583329492175429632:(1583502157921919007,1583502143799820439,"Lake Orsanne"),
+    1583329497502056550:(1583502307965014048,1583502298443812884,"Dravennic Range"),
+    1583329502841544845:(1583502331167907993,1583502319251751132,"Coast of Merault"),
+    1583329508075905024:(1583502347374432460,1583502337933185155,"The Borderlands"),
+    1583304743999119487:(1583918526140252252,1583918522785071124,"House D’Auvren"),
+    1583304751355797545:(1583918527037833349,1583918522785071124,"House Vardonne"),
+    1583304766262616184:(1583918528560373862,1583918522785071124,"House Draust"),
+    1583304999231033344:(1583918529181122782,1583918522785071124,"House Bellecour"),
+    1583305009204826133:(1583918530104131696,1583918522785071124,"House Mornavec"),
+    1583305021783539732:(1583918531341328559,1583918522785071124,"House Ordelain"),
+    1583303487901540402:(1583918792692600844,1583918789333090386,"Throne Room"),
+    1583303716004433932:(1583918793019760784,1583918789333090386,"Royal Ballroom"),
+    1583303725487886417:(1583918794202550383,1583918789333090386,"Council Chamber"),
+    1583303741983948882:(1583918795112718390,1583918789333090386,"Diplomatic Chambers"),
+    1583303985664761926:(1583919047282794557,1583919042576781456,"Cathedral & Temples"),
+    1583303995953389690:(1583919048096219287,1583919042576781456,"Clerical Council"),
+    1583304228804501724:(1583919048750665839,1583919042576781456,"The Inquisition"),
+    1583329518091903108:(1583919293236641945,1583919290116079636,"Velvet Parlour"),
+    1583329524563574826:(1583919294738333902,1583919290116079636,"Velvet Salons"),
+    1583329728905871500:(1583919296734560337,1583919290116079636,"The Whisper Market"),
+}
+GUIDE_REFERENCE_FORUMS={NAV_LIBRARY,SIMPLE_APPLICATIONS,SIMPLE_ROSTERS,SIMPLE_SPECIES,SIMPLE_BESTIARY,
+    1583305763772956672,1583329751450263616,1583305503289905272,1583918522785071124}
+def audit_label(text):
+    return " ".join(re.sub(r"[^a-z0-9]+"," ",access_channel_key(text).casefold()).split())
+def message_navigation_parts(m):
+    yield ("content",m.content or "")
+    for i,e in enumerate(m.embeds):
+        yield (f"embed {i} description",e.description or "")
+        yield (f"embed {i} title",e.title or "")
+        if e.url:yield (f"embed {i} URL",e.url)
+        if e.author.url:yield (f"embed {i} author URL",e.author.url)
+        for j,f in enumerate(e.fields):
+            yield (f"embed {i} field {j}: {f.name}",f.value)
+    for row in m.components:
+        for button in getattr(row,"children",()) or ():
+            if getattr(button,"url",None):
+                yield ("button: "+str(getattr(button,"label","link")),button.url)
+
+def repair_reference_text(value,source_id,verified_routes):
+    if not value:return value
+    for oid,(dest,parent,title) in verified_routes.items():
+        # Don't relabel an archived-history link as a link to a newly-created
+        # guide. The old history is not replicated in the new location post.
+        value=value.replace("**Original location & existing scene history**\n"+f"<#{oid}>",
+            "**Scene history**\nEarlier writing remains preserved in Legacy RP. Ask staff if you need access to the archived room.")
+    def replace(match):
+        old=int(match.group("mention") or match.group("channel"))
+        if old not in verified_routes:return match.group(0)
+        if match.group("guild") and int(match.group("guild"))!=P.DESTINATION:return match.group(0)
+        if match.group("message"):return match.group(0) # An old message permalink is not a new guide.
+        dest,parent,title=verified_routes[old]
+        if dest==source_id:
+            # Avoid an accidental self-link in a location guide.
+            return title
+        url=f"https://discord.com/channels/{P.DESTINATION}/{dest}"
+        if match.group("mention"):return f"[{title}]({url})"
+        return url
+    return LINK_RE.sub(replace,value)
+
+async def audit_noctavia_links(g,client,W,actor=None,repair=False):
+    if g.id!=P.DESTINATION or (actor is not None and not await W.A.may_import(g,actor)):
+        raise P.ProtectedResource("authorized Equinox staff only")
+    if repair and actor is None:raise P.ProtectedResource("explicit staff authorization required for edits")
+    roles=await g.fetch_roles();rm={r.id:r for r in roles}
+    default=rm[g.id];verified=rm.get(VERIFIED_ACCESS_ROLE)
+    if not verified or verified.name!="Verified":raise P.ProtectedResource("Verified role identity differs")
+    raw=await g._state.http.get_all_guild_channels(g.id);live={int(c["id"]):c for c in raw}
+    public_parents={cid for cid,row in live.items() if row.get("type")==4 and "noctavia" in normalized(row["name"])
+        and "legacy" not in normalized(row["name"]) and "administration" not in normalized(row["name"])}
+    public={cid:row for cid,row in live.items() if row.get("type") in (0,15)
+        and int(row.get("parent_id") or 0) in public_parents and access_effective(row,verified,default)&ACCESS_VIEW}
+    target_cache={};permalink_cache={};scan_errors=[];issues=[];routes={}
+    aliases={}
+    def add_alias(label,cid):
+        key=audit_label(label)
+        if key:aliases.setdefault(key,set()).add(cid)
+    for section,entries in CLEAN_DIRECTORY:
+        for label,cid,key in entries:
+            if cid in live:add_alias(label,cid)
+    for cid,row in live.items():
+        if row.get("type") in (0,15):add_alias(row["name"],cid)
+    async def destination(cid):
+        if cid in target_cache:return target_cache[cid]
+        row=live.get(cid)
+        if row is not None:
+            if row.get("type") not in (0,5,15,16):
+                result=(False,"not a readable text/forum channel",row.get("name",""))
+            elif not access_effective(row,verified,default)&ACCESS_VIEW:
+                result=(False,"not visible to Verified",row.get("name",""))
+            elif not access_effective(row,verified,default)&ACCESS_READ:
+                result=(False,"Verified cannot read history",row.get("name",""))
+            else:result=(True,"",row.get("name",""))
+        else:
+            try:
+                ch=await client.fetch_channel(cid)
+                if not isinstance(ch,discord.Thread) or ch.guild.id!=g.id:
+                    result=(False,"not a public thread in Equinox",getattr(ch,"name",""))
+                elif ch.type==discord.ChannelType.private_thread:
+                    result=(False,"private thread",ch.name)
+                else:
+                    parent_ok,why,_=await destination(ch.parent_id)
+                    result=(parent_ok,why,ch.name)
+                    if parent_ok:add_alias(ch.name,ch.id)
+            except discord.NotFound:result=(False,"destination missing","")
+            except discord.Forbidden:result=(False,"destination inaccessible to the bot","")
+            except discord.HTTPException:result=(False,"destination verification failed","")
+        target_cache[cid]=result
+        return result
+    # Each replacement is independently checked against the exact title,
+    # current forum parent and original bot author. Never redirect a link
+    # merely because a similarly named channel exists.
+    for old,(new,parent,title) in LEGACY_LINK_GUIDES.items():
+        try:
+            ch=await client.fetch_channel(new)
+            ok,_,_=await destination(new)
+            original_ok,_,_=await destination(old)
+            if not ok or original_ok or not isinstance(ch,discord.Thread) or ch.parent_id!=parent or post_title_key(ch.name)!=post_title_key(title):
+                continue
+            parent_row=live.get(parent)
+            if not parent_row or int(parent_row.get("parent_id") or 0) not in public_parents:continue
+            m=await ch.fetch_message(ch.id)
+            if m.author.id==client.user.id and m.channel.id==ch.id:routes[old]=(new,parent,title);add_alias(title,new)
+        except (discord.NotFound,discord.Forbidden,discord.HTTPException):
+            continue
+    active=await g.active_threads()
+    scanned=0;links=0;valid=0;fixed=0;external=0;forums=0
+    async def check_message(m,channel):
+        nonlocal scanned,links,valid,fixed,external
+        if m.author.id!=client.user.id:return
+        scanned+=1
+        if repair:
+            old_content=m.content or "";new_content=repair_reference_text(old_content,channel.id,routes)
+            old_embeds=m.embeds;new_embeds=[]
+            for e in old_embeds:
+                updated=e.copy()
+                if e.title:updated.title=repair_reference_text(e.title,channel.id,routes)
+                if e.description:updated.description=repair_reference_text(e.description,channel.id,routes)
+                if e.url:updated.url=repair_reference_text(e.url,channel.id,routes)
+                for idx,f in enumerate(e.fields):
+                    value=repair_reference_text(f.value,channel.id,routes)
+                    if value!=f.value:updated.set_field_at(idx,name=f.name,value=value,inline=f.inline)
+                new_embeds.append(updated)
+            changed=new_content!=old_content or [e.to_dict() for e in new_embeds]!=[e.to_dict() for e in old_embeds]
+            if changed:
+                if len(new_content)>2000 or sum(len(e) for e in new_embeds)>6000 or any(len(e.description or "")>4096 or any(len(f.value)>1024 for f in e.fields) for e in new_embeds):
+                    scan_errors.append({"source":str(m.id),"channel":channel.name,"reason":"rewritten reference would exceed Discord limits"})
+                else:
+                    try:
+                        fresh=await channel.fetch_message(m.id)
+                        if fresh.author.id!=client.user.id or fresh.content!=old_content or [e.to_dict() for e in fresh.embeds]!=[e.to_dict() for e in old_embeds]:
+                            raise P.ProtectedResource("reference changed while reviewing")
+                        state=await client.fetch_channel(channel.id) if isinstance(channel,discord.Thread) else channel
+                        was_archived=isinstance(state,discord.Thread) and state.archived
+                        was_locked=state.locked if isinstance(state,discord.Thread) else False
+                        kwargs={"allowed_mentions":discord.AllowedMentions.none()}
+                        if new_content!=old_content:kwargs["content"]=new_content
+                        if [e.to_dict() for e in new_embeds]!=[e.to_dict() for e in old_embeds]:kwargs["embeds"]=new_embeds
+                        try:
+                            if was_archived:await state.edit(archived=False,reason="Temporarily reopen bot reference to repair obsolete links")
+                            await fresh.edit(**kwargs)
+                            m=await channel.fetch_message(m.id)
+                            if m.content!=new_content or [(e.description,[(f.name,f.value) for f in e.fields]) for e in m.embeds]!=[(e.description,[(f.name,f.value) for f in e.fields]) for e in new_embeds]:
+                                raise P.ProtectedResource("reference link readback differs")
+                            fixed+=1
+                        finally:
+                            if was_archived:await state.edit(archived=True,locked=was_locked,reason="Restore original reference archive status")
+                    except (discord.HTTPException,P.ProtectedResource) as exc:
+                        scan_errors.append({"source":str(m.id),"channel":channel.name,"reason":"reference edit paused: "+str(exc)})
+        for part,value in message_navigation_parts(m):
+            if not value:continue
+            # A non-Discord web address is recorded separately, not claimed
+            # as reachable by every member or fetched by this Discord bot.
+            external+=sum(1 for u in re.findall(r"https?://[^\s<>)]+",value) if not LINK_RE.match(u))
+            for match in LINK_RE.finditer(value):
+                links+=1
+                cid=int(match.group("mention") or match.group("channel"))
+                guild_id=int(match.group("guild") or g.id)
+                mid=int(match.group("message")) if match.group("message") else None
+                label_match=re.search(r"\[([^\]\n]{1,160})\]\($",value[:match.start()])
+                label=label_match.group(1) if label_match else ""
+                if guild_id!=g.id:
+                    ok=False;why="cross-server link not verified";name=""
+                else:
+                    ok,why,name=await destination(cid)
+                    if ok and mid:
+                        if (cid,mid) not in permalink_cache:
+                            try:
+                                ch=await client.fetch_channel(cid)
+                                if not isinstance(ch,(discord.TextChannel,discord.Thread)):raise P.ProtectedResource("link targets a forum instead of a message channel")
+                                source=await ch.fetch_message(mid)
+                                permalink_cache[(cid,mid)]=(source.channel.id==cid,"")
+                            except (discord.NotFound,discord.Forbidden,discord.HTTPException,P.ProtectedResource) as exc:
+                                permalink_cache[(cid,mid)]=(False,"message permalink missing or inaccessible")
+                        ok,why=permalink_cache[(cid,mid)]
+                    if ok and label:
+                        known=aliases.get(audit_label(label),set())
+                        if known and cid not in known and audit_label(label)!=audit_label(name):
+                            ok=False;why="label points to a different known destination"
+                if ok:valid+=1
+                else:
+                    issues.append({"source":str(m.id),"channel":channel.name,"part":part,"label":label,
+                        "target":str(cid),"message":str(mid) if mid else None,"reason":why,
+                        "replacement":str(routes[cid][0]) if cid in routes and not mid else None})
+    # All bot-authored public reference messages in text channels, plus the
+    # original reference starters in every current forum. In reference forums
+    # also read bot-authored follow-up messages; member writing is not audited.
+    for cid,row in public.items():
+        try:
+            ch=await client.fetch_channel(cid)
+            if isinstance(ch,discord.TextChannel):
+                async for m in ch.history(limit=None):
+                    if m.author.id==client.user.id:await check_message(m,ch)
+            elif isinstance(ch,discord.ForumChannel):
+                forums+=1
+                entries={t.id:t for t in active if t.parent_id==cid}
+                async for t in ch.archived_threads(limit=None):
+                    if t.parent_id==cid:entries[t.id]=t
+                for t in entries.values():
+                    try:
+                        starter=await t.fetch_message(t.id)
+                        if starter.author.id!=client.user.id:continue
+                        await check_message(starter,t)
+                        if cid in GUIDE_REFERENCE_FORUMS:
+                            async for m in t.history(limit=None):
+                                if m.id!=starter.id and m.author.id==client.user.id:await check_message(m,t)
+                    except (discord.HTTPException,P.ProtectedResource) as exc:scan_errors.append({"channel":t.name,"reason":str(exc)[:220]})
+        except (discord.HTTPException,P.ProtectedResource) as exc:scan_errors.append({"channel":row["name"],"reason":str(exc)[:220]})
+    report={"channels":len(public),"forums":forums,"reference_messages":scanned,"discord_links":links,"verified":valid,
+        "issues":issues,"other_web_links":external,"scan_errors":scan_errors,"repaired_messages":fixed,"safe_routes":len(routes)}
+    print("NOCTAVIA LINK AUDIT SUMMARY "+json.dumps({k:v for k,v in report.items() if k not in ("issues","scan_errors")}|{"issues":len(issues),"scan_errors":len(scan_errors)},ensure_ascii=False),flush=True)
+    for issue in issues:print("NOCTAVIA LINK AUDIT ISSUE "+json.dumps(issue,ensure_ascii=False),flush=True)
+    for error in scan_errors:print("NOCTAVIA LINK AUDIT ERROR "+json.dumps(error,ensure_ascii=False),flush=True)
+    return report
+
+async def startup_noctavia_link_audit(client,W):
+    try:
+        g=client.get_guild(P.DESTINATION)
+        if g:await audit_noctavia_links(g,client,W)
+    except Exception as exc:
+        print("NOCTAVIA LINK AUDIT STOPPED",type(exc).__name__,str(exc),flush=True)
+
 async def register(client,W):
     target=discord.Object(id=P.DESTINATION)
     @app_commands.command(name="erriad-layout-preview",description="Preview Lana's new additive Erriad categories without changing existing channels")
@@ -2975,6 +3232,23 @@ async def register(client,W):
                 await i.followup.send("Navigation repair paused: "+str(exc)+". No channels, roles or player posts removed; prior reference edits may have completed.",ephemeral=True)
     client.tree.add_command(fix_nav_command,guild=target)
 
+    @app_commands.command(name="noctavia-verify-links",description="Check Noctavia's guide links and repair verified obsolete location references")
+    @app_commands.default_permissions(manage_messages=True)
+    async def verify_links_command(i:discord.Interaction):
+        if i.guild_id!=P.DESTINATION or i.guild is None:return await i.response.send_message("Wrong server.",ephemeral=True)
+        await i.response.defer(ephemeral=True,thinking=True)
+        if W.LOCK.locked():return await i.followup.send("Another operation is running; retry afterward.",ephemeral=True)
+        async with W.LOCK:
+            try:
+                report=await audit_noctavia_links(i.guild,client,W,i.user.id,repair=True)
+                await i.followup.send(f"**Noctavia link audit complete.** Verified {report['verified']}/{report['discord_links']} Discord links across {report['reference_messages']} Architect reference messages. {report['repaired_messages']} messages repaired. {len(report['issues'])} links and {len(report['scan_errors'])} scans need review; {report['other_web_links']} external web URLs not tested. No roles, channels, permissions or member posts changed.",
+                    file=discord.File(io.BytesIO(json.dumps(report,ensure_ascii=False,indent=2).encode()),filename="Noctavia-Link-Verification.json"),ephemeral=True)
+            except Exception as exc:
+                print("NOCTAVIA LINK AUDIT STOPPED",type(exc).__name__,str(exc),flush=True)
+                await i.followup.send("Link audit paused: "+str(exc)+". No channels, roles or player posts deleted; any completed reference edits remain intact.",ephemeral=True)
+    client.tree.add_command(verify_links_command,guild=target)
+
+
     @app_commands.command(name="noctavia-simplify",description="Organize Noctavia like Erriad, preserve lore, create public application forms and update navigation")
     @app_commands.default_permissions(manage_messages=True)
     async def simplify_command(i:discord.Interaction):
@@ -2998,7 +3272,8 @@ async def register(client,W):
     client.tree.add_command(access_audit_command,guild=target)
     client.tree.add_command(access_open_command,guild=target)
     asyncio.create_task(startup_noctavia_access_audit(client,W))
-    asyncio.create_task(startup_equniox_format_audit(client,W))
+    # Run the read-only navigation audit; avoid concurrent large format samples.
+    asyncio.create_task(startup_noctavia_link_audit(client,W))
 
     client.tree.add_command(rp_finish_command,guild=target)
     client.tree.add_command(rp_forums_command,guild=target)
