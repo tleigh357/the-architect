@@ -2218,19 +2218,21 @@ async def register(client,W):
                 report=await noctavia_live_access_audit(i.guild,client,W,i.user.id)
             detail=f"**Noctavia access audit — no changes.**\n{report['public']} public channels/forums; {report['restricted']} restricted or review-only channels left untouched. {report['everyone_visible']} public channels visible without any role."
             detail+="\nExisting roles and current public channel visibility:\n"+"\n".join(f"• {r['name']}: {r['visible']}/{report['public']}" for r in report["existing_roles"])
-            await i.followup.send(detail[:1700]+("\nRegistry verified. Use /noctavia-open-access with the existing rules-accepted role." if report.get("registry_verified",True) else "\nOwnership registry unavailable. The nine specifically audited hidden member-facing channels can be repaired using /noctavia-open-access with Verified. All other writes remain blocked."),file=discord.File(io.BytesIO(json.dumps(report,indent=2,ensure_ascii=False).encode()),filename="Noctavia-Access-Audit.json"),ephemeral=True)
+            await i.followup.send(detail[:1700]+("\nRegistry verified. Use /noctavia-open-access (automatically uses Verified)." if report.get("registry_verified",True) else "\nOwnership registry unavailable. The nine specifically audited hidden member-facing channels can be repaired using /noctavia-open-access (automatically uses Verified). All other writes remain blocked."),file=discord.File(io.BytesIO(json.dumps(report,indent=2,ensure_ascii=False).encode()),filename="Noctavia-Access-Audit.json"),ephemeral=True)
         except Exception as exc:
             await i.followup.send("Audit stopped: "+str(exc)+". No writes.",ephemeral=True)
 
     @app_commands.command(name="noctavia-open-access",description="Allow the existing rules-accepted role to read Noctavia's public channels")
-    @app_commands.describe(verified_role="Select the existing server rules-accepted role (not a Noctavia or staff role)")
     @app_commands.default_permissions(manage_messages=True)
-    async def access_open_command(i:discord.Interaction,verified_role:discord.Role):
+    async def access_open_command(i:discord.Interaction):
         if i.guild_id!=P.DESTINATION or i.guild is None:return await i.response.send_message("Wrong server.",ephemeral=True)
         await i.response.defer(ephemeral=True,thinking=True)
         if W.LOCK.locked():return await i.followup.send("Another operation is running; retry afterward.",ephemeral=True)
         async with W.LOCK:
             try:
+                roles=await i.guild.fetch_roles()
+                verified_role=next((r for r in roles if r.id==VERIFIED_ACCESS_ROLE and r.name=="Verified" and not r.managed and not r.permissions.administrator),None)
+                if verified_role is None:raise P.ProtectedResource("the audited Verified role is missing or changed; no permissions modified")
                 opened,already,skipped=await noctavia_access_open(i.guild,client,W,i.user.id,verified_role)
                 await i.followup.send(f"**Noctavia visibility updated for {verified_role.name}.** {len(opened)} member-facing channels/forums opened; {len(already)} already visible. References are read-only; the three original submission/plotting portals allow member posts. Staff/private rooms, existing roles, Erriad, and all messages unchanged."+
                     ("\nNeeds review: "+ "; ".join(skipped) if skipped else ""),ephemeral=True,allowed_mentions=discord.AllowedMentions.none())
