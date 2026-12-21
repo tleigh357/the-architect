@@ -487,6 +487,62 @@ async def audit_interrupted_import(client):
     except Exception as exc:
         print("ERRIAD DIAGNOSTIC FAILED",type(exc).__name__,str(exc),"zero server writes",flush=True)
 
+
+def application_template():
+    """Reuse the Noctavian sheet without kingdom-specific requirements."""
+    from polish_lore import PAGES
+    return PAGES["character-template"].replace(
+        "Consult the Royal Library and the fixed royal registry before requesting titles or restricted affiliations.",
+        "Consult your server's lore and staff before requesting titles or restricted affiliations."
+    ).replace(
+        "**Species:** (shared guide required)", "**Species:** (see the relevant species guide)"
+    )
+
+async def publish_application(i, channel, forum_tag=None):
+    """Post a single template on explicit request; never edit channel settings."""
+    if i.guild_id != DEST or i.guild is None or channel.guild.id != DEST:
+        return await i.response.send_message("Choose a channel in Erriad.", ephemeral=True)
+    await i.response.defer(ephemeral=True, thinking=True)
+    try:
+        if not await A.may_import(i.guild, i.user.id):
+            return await i.followup.send("Only the Erriad owner or designated moderators may post application templates.", ephemeral=True)
+        if isinstance(channel, discord.Thread) and (channel.archived or channel.locked):
+            return await i.followup.send("Choose an active, unlocked thread or another channel.", ephemeral=True)
+        members = (i.user, i.guild.me)
+        for member in members:
+            if member is None:
+                return await i.followup.send("Unable to verify channel permissions.", ephemeral=True)
+            permissions = channel.permissions_for(member)
+            can_send = permissions.send_messages_in_threads if isinstance(channel, discord.Thread) else permissions.send_messages
+            if not permissions.view_channel or not can_send:
+                return await i.followup.send("Both you and the Architect need permission to view and post in that channel.", ephemeral=True)
+        body = "# Character Application\\n" + application_template()
+        if isinstance(channel, discord.ForumChannel):
+            tags = []
+            if forum_tag:
+                matches = [tag for tag in channel.available_tags if tag.name.casefold() == forum_tag.strip().casefold()]
+                if len(matches) != 1:
+                    return await i.followup.send("Choose an exact existing forum tag name.", ephemeral=True)
+                if matches[0].moderated and any(not channel.permissions_for(m).manage_threads for m in members):
+                    return await i.followup.send("This moderated tag requires both you and the Architect to manage threads.", ephemeral=True)
+                tags = matches
+            elif getattr(channel.flags, "require_tag", False):
+                return await i.followup.send("This forum requires a tag. Run the command again with forum_tag set to an existing tag name.", ephemeral=True)
+            result = await channel.create_thread(name="Character Application Template", content=body,
+                                                 applied_tags=tags, allowed_mentions=MENTIONS,
+                                                 reason="Erriad staff requested a character application template")
+            link = result.message.jump_url
+        else:
+            if forum_tag:
+                return await i.followup.send("A forum tag can only be used with a forum channel.", ephemeral=True)
+            message = await channel.send(body, allowed_mentions=MENTIONS)
+            link = message.jump_url
+    except discord.Forbidden:
+        return await i.followup.send("Discord denied permission to post. Check channel access and bot permissions.", ephemeral=True)
+    except discord.HTTPException:
+        return await i.followup.send("Discord could not confirm the post. Check the destination before retrying.", ephemeral=True)
+    await i.followup.send("Character application template posted: " + link, ephemeral=True)
+
 async def register(client):
     if client.get_guild(DEST) is None:return
     @app_commands.command(name="noctavia-preview",description="Erriad staff-only read-only Noctavian expansion preview")
@@ -675,7 +731,17 @@ async def register(client):
                 print("ERRIAD ROLE EDIT STOPPED",type(exc).__name__,str(exc),flush=True)
                 await i.followup.send("Edit refused. Only registered expansion roles are editable.",ephemeral=True)
 
-    for command in (preview_command,import_command,edit_location,edit_lore,royal_slot,edit_category,edit_role):client.tree.add_command(command,guild=TARGET)
+
+    @app_commands.command(name="character-application", description="Post the character application template to a channel")
+    @app_commands.default_permissions(manage_messages=True)
+    @app_commands.describe(channel="Text channel, forum or active thread to post in",
+                           forum_tag="Optional exact forum tag name; required if the forum requires tags")
+    async def character_application(i: discord.Interaction,
+                                    channel: discord.TextChannel | discord.ForumChannel | discord.Thread,
+                                    forum_tag: str | None = None):
+        await publish_application(i, channel, forum_tag)
+
+    for command in (preview_command,import_command,edit_location,edit_lore,royal_slot,edit_category,edit_role,character_application):client.tree.add_command(command,guild=TARGET)
     import sys
     import erriad_layout
     await erriad_layout.register(client,sys.modules[__name__])
