@@ -498,6 +498,152 @@ def application_template():
         "**Species:** (shared guide required)", "**Species:** (see the relevant species guide)"
     )
 
+
+APPLICATION_TYPES = {
+    "citizen": ("Citizen", "Occupation & affiliations", "Occupation, home, affiliations and desired roleplay themes."),
+    "royal": ("Royal Court", "Requested court role or title", "Court title or seat, house, obligations and justification."),
+    "noble": ("Noble House", "Requested house and standing", "House, lineage or ties, title, duties and justification."),
+    "guild": ("Guild or Pack Leader", "Guild or pack leadership", "Guild/pack name, leadership role, purpose, members and experience."),
+    "military": ("Erriad Military", "Requested military position", "Branch/unit, rank requested, training, duties and justification."),
+}
+
+
+def application_access(channel, member):
+    if member is None:
+        return False
+    permissions = channel.permissions_for(member)
+    can_send = permissions.send_messages_in_threads if isinstance(channel, discord.Thread) else permissions.send_messages
+    return permissions.view_channel and can_send
+
+
+def application_forum_tags(forum, panel_thread, category, members):
+    """Prefer a non-moderated pending or category tag; never bypass tag restrictions."""
+    tags = list(forum.available_tags)
+    permitted = [tag for tag in tags if not tag.moderated or all(
+        forum.permissions_for(member).manage_threads for member in members
+    )]
+    names = (category.casefold(), "pending review", "pending", "under review", "application", "applications")
+    for name in names:
+        match = next((tag for tag in permitted if tag.name.casefold() == name), None)
+        if match:
+            return [match]
+    if getattr(forum.flags, "require_tag", False):
+        inherited_ids = {tag.id for tag in panel_thread.applied_tags}
+        match = next((tag for tag in permitted if tag.id in inherited_ids), None)
+        return [match] if match else None
+    return []
+
+
+class CharacterApplicationModal(discord.ui.Modal):
+    def __init__(self, category, channel_id, panel_id):
+        label, detail_label, detail_prompt = APPLICATION_TYPES[category]
+        super().__init__(title=label + " Application", timeout=900)
+        self.category = category
+        self.channel_id = channel_id
+        self.panel_id = panel_id
+        self.character_name = discord.ui.TextInput(label="Character name & aliases", max_length=100)
+        self.identity = discord.ui.TextInput(
+            label="Identity", placeholder="Age/apparent age, species, citizenship and residence.",
+            style=discord.TextStyle.paragraph, max_length=800)
+        self.character = discord.ui.TextInput(
+            label="The character", placeholder="Appearance, personality, motivations, history, relationships and obligations.",
+            style=discord.TextStyle.paragraph, max_length=1000)
+        self.gifts = discord.ui.TextInput(
+            label="Magic, skills & limitations", placeholder="Innate magic, costs, limitations, skills and learned experience.",
+            style=discord.TextStyle.paragraph, max_length=800, required=False)
+        self.details = discord.ui.TextInput(
+            label=detail_label, placeholder=detail_prompt,
+            style=discord.TextStyle.paragraph, max_length=1000)
+        for item in (self.character_name, self.identity, self.character, self.gifts, self.details):
+            self.add_item(item)
+
+    async def on_submit(self, i):
+        if i.guild_id != DEST or i.guild is None or i.channel_id != self.channel_id:
+            return await i.response.send_message("This application is only valid in its original Erriad channel.", ephemeral=True)
+        await i.response.defer(ephemeral=True, thinking=True)
+        try:
+            channel = i.channel
+            if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+                return await i.followup.send("This application channel is no longer available.", ephemeral=True)
+            if isinstance(channel, discord.Thread) and (channel.archived or channel.locked):
+                return await i.followup.send("This thread is closed. Ask staff to reopen the application panel.", ephemeral=True)
+            members = (i.user, i.guild.me)
+            if not all(application_access(channel, member) for member in members):
+                return await i.followup.send("You or the Architect no longer have permission to post here.", ephemeral=True)
+            panel = await channel.fetch_message(self.panel_id)
+            if panel.author.id != i.client.user.id or not panel.components:
+                return await i.followup.send("The original application panel is no longer active.", ephemeral=True)
+            label, detail_label, _ = APPLICATION_TYPES[self.category]
+            name = str(self.character_name.value).strip()
+            identity = str(self.identity.value).strip()
+            character = str(self.character.value).strip()
+            details = str(self.details.value).strip()
+            if not all((name, identity, character, details)):
+                return await i.followup.send("Please complete all required fields; blank answers cannot be submitted.", ephemeral=True)
+            embed = discord.Embed(title=name, description="**" + label + " Application**\nSubmitted by <@" + str(i.user.id) + ">",
+                                  colour=ROSE)
+            for heading, value in (
+                ("Identity", identity),
+                ("The Character", character),
+                ("Magic, skills & limitations", str(self.gifts.value).strip() or "None provided"),
+                (detail_label, details),
+            ):
+                embed.add_field(name=heading, value=value, inline=False)
+            embed.set_footer(text="Pending staff review • Submission does not confer approval")
+            # A starter panel posted to a forum creates a separate application post.
+            # Panels explicitly sent inside an existing thread post into that thread.
+            if isinstance(channel, discord.Thread) and self.panel_id == channel.id:
+                parent = channel.parent
+                if parent is None and channel.parent_id:
+                    parent = await i.client.fetch_channel(channel.parent_id)
+                if isinstance(parent, discord.ForumChannel):
+                    if not all(application_access(parent, member) for member in members):
+                        return await i.followup.send("You or the Architect lack permission to create a forum application.", ephemeral=True)
+                    tags = application_forum_tags(parent, channel, label, members)
+                    if tags is None:
+                        return await i.followup.send("The forum requires a usable tag. Ask staff to configure a non-moderated application tag.", ephemeral=True)
+                    thread_name = (label + " · " + " ".join(name.split()))[:100]
+                    result = await parent.create_thread(name=thread_name, embed=embed, applied_tags=tags, allowed_mentions=MENTIONS,
+                                                        reason="Character application submitted through Erriad panel")
+                    link = result.message.jump_url
+                else:
+                    message = await channel.send(embed=embed, allowed_mentions=MENTIONS)
+                    link = message.jump_url
+            else:
+                message = await channel.send(embed=embed, allowed_mentions=MENTIONS)
+                link = message.jump_url
+        except discord.Forbidden:
+            return await i.followup.send("Discord denied permission to submit. Ask a staff member to check the channel.", ephemeral=True)
+        except discord.HTTPException:
+            return await i.followup.send("Discord could not confirm your submission. Check the destination before trying again.", ephemeral=True)
+        await i.followup.send("Your application has been submitted for staff review: " + link, ephemeral=True)
+
+
+class ApplicationCategoryButton(discord.ui.Button):
+    def __init__(self, category, row):
+        super().__init__(label=APPLICATION_TYPES[category][0], style=discord.ButtonStyle.primary,
+                         custom_id="erriad:character:application:" + category + ":v1", row=row)
+        self.category = category
+
+    async def callback(self, i):
+        if i.guild_id != DEST or i.guild is None or i.message is None or i.message.author.id != i.client.user.id:
+            return await i.response.send_message("This application panel is not available here.", ephemeral=True)
+        if not isinstance(i.channel, (discord.TextChannel, discord.Thread)):
+            return await i.response.send_message("This application channel is no longer available.", ephemeral=True)
+        if isinstance(i.channel, discord.Thread) and (i.channel.archived or i.channel.locked):
+            return await i.response.send_message("This application thread is closed.", ephemeral=True)
+        if not application_access(i.channel, i.user):
+            return await i.response.send_message("You need permission to post here before applying.", ephemeral=True)
+        await i.response.send_modal(CharacterApplicationModal(self.category, i.channel_id, i.message.id))
+
+
+class ApplicationView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+        for index, category in enumerate(APPLICATION_TYPES):
+            self.add_item(ApplicationCategoryButton(category, 0 if index < 3 else 1))
+
+
 async def publish_application(i, channel, forum_tag=None):
     """Post a single template on explicit request; never edit channel settings."""
     if i.guild_id != DEST or i.guild is None or channel.guild.id != DEST:
@@ -516,7 +662,7 @@ async def publish_application(i, channel, forum_tag=None):
             can_send = permissions.send_messages_in_threads if isinstance(channel, discord.Thread) else permissions.send_messages
             if not permissions.view_channel or not can_send:
                 return await i.followup.send("Both you and the Architect need permission to view and post in that channel.", ephemeral=True)
-        body = "# Character Application\\n" + application_template()
+        body = "# Character Application\nChoose a category below to open your application form. Submissions are posted for staff review; do not include private real-life information.\n\n" + application_template()
         if isinstance(channel, discord.ForumChannel):
             tags = []
             if forum_tag:
@@ -528,14 +674,14 @@ async def publish_application(i, channel, forum_tag=None):
                 tags = matches
             elif getattr(channel.flags, "require_tag", False):
                 return await i.followup.send("This forum requires a tag. Run the command again with forum_tag set to an existing tag name.", ephemeral=True)
-            result = await channel.create_thread(name="Character Application Template", content=body,
+            result = await channel.create_thread(name="Character Application Template", content=body, view=ApplicationView(),
                                                  applied_tags=tags, allowed_mentions=MENTIONS,
                                                  reason="Erriad staff requested a character application template")
             link = result.message.jump_url
         else:
             if forum_tag:
                 return await i.followup.send("A forum tag can only be used with a forum channel.", ephemeral=True)
-            message = await channel.send(body, allowed_mentions=MENTIONS)
+            message = await channel.send(body, view=ApplicationView(), allowed_mentions=MENTIONS)
             link = message.jump_url
     except discord.Forbidden:
         return await i.followup.send("Discord denied permission to post. Check channel access and bot permissions.", ephemeral=True)
@@ -545,6 +691,7 @@ async def publish_application(i, channel, forum_tag=None):
 
 async def register(client):
     if client.get_guild(DEST) is None:return
+    client.add_view(ApplicationView())
     @app_commands.command(name="noctavia-preview",description="Erriad staff-only read-only Noctavian expansion preview")
     @app_commands.default_permissions(manage_messages=True)
     async def preview_command(i:discord.Interaction):
@@ -732,7 +879,7 @@ async def register(client):
                 await i.followup.send("Edit refused. Only registered expansion roles are editable.",ephemeral=True)
 
 
-    @app_commands.command(name="character-application", description="Post the character application template to a channel")
+    @app_commands.command(name="character-application", description="Post the interactive character application panel to a channel")
     @app_commands.default_permissions(manage_messages=True)
     @app_commands.describe(channel="Text channel, forum or active thread to post in",
                            forum_tag="Optional exact forum tag name; required if the forum requires tags")
